@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ChatRun</title>
+  <link rel="stylesheet" href="./app.css?v=17">
+  <script src="./runtime-config.js"></script>
+  <script type="module" src="./js/app.js?v=32"></script>
+</head>
+<body data-debug-open="true">
+  <main class="auth-shell" id="auth-shell" aria-labelledby="auth-title">
+    <div class="auth-card">
+      <h1 id="auth-title">登录</h1>
+      <p class="panel-message" id="auth-status" role="status">正在检查登录状态…</p>
+      <form class="schedule-form" id="auth-form" hidden>
+        <label class="field"><span class="field__label">用户名</span>
+          <input name="username" autocomplete="username" maxlength="128" required>
+        </label>
+        <label class="field"><span class="field__label">密码</span>
+          <input name="password" type="password" autocomplete="current-password" maxlength="256" required>
+        </label>
+        <div class="resource-actions">
+          <button type="submit" class="button button--primary" id="auth-submit">登录</button>
+          <button type="button" class="button button--ghost" id="auth-mode">注册</button>
+        </div>
+      </form>
+      <button type="button" class="button button--ghost" id="auth-retry" hidden>重试连接</button>
+    </div>
+  </main>
+  <div class="app" id="app" hidden>
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar__top">
+        <div class="sidebar__heading">
+          <div class="brand">
+            <span class="brand__mark" aria-hidden="true"></span>
+            <span class="brand__name">ChatRun</span>
+          </div>
+          <button type="button" class="button button--ghost" id="open-workspace">工作区</button>
+        </div>
+        <div class="sidebar__tools" role="group" aria-label="侧边栏视图">
+          <button type="button" class="button button--ghost" id="show-conversations" aria-controls="conversation-pane" aria-pressed="true">会话</button>
+          <button type="button" class="button button--ghost" id="open-tasks" aria-controls="task-pane" aria-pressed="false">定时任务</button>
+        </div>
+      </div>
+      <div class="sidebar__section" id="conversation-pane">
+        <button type="button" class="new-chat sidebar__primary" id="new-conversation">
+          <span class="new-chat__icon" aria-hidden="true">＋</span>新对话
+        </button>
+        <nav class="sidebar__list" id="sidebar-history" aria-label="会话记录"></nav>
+      </div>
+      <section class="sidebar__section" id="task-pane" aria-labelledby="open-tasks" hidden>
+        <button type="button" class="new-chat sidebar__primary" id="new-schedule">
+          <span class="new-chat__icon" aria-hidden="true">＋</span>新建定时任务
+        </button>
+        <p class="panel-message sidebar__notice" id="task-list-status" role="status" hidden></p>
+        <p class="panel-message sidebar__notice" id="schedules-status" role="status" hidden></p>
+        <p class="panel-message sidebar__notice" id="schedules-load-status" role="status" hidden></p>
+        <div class="sidebar__list" id="task-list"></div>
+      </section>
+      <div class="sidebar__foot">
+        <span class="account-name" id="account-name"></span>
+        <label class="field" id="tenant-field" hidden>
+          <span class="field__label">当前空间</span>
+          <select id="tenant-select"></select>
+        </label>
+        <p class="panel-message" id="account-status" role="status" hidden></p>
+        <div class="resource-actions">
+          <button type="button" class="button button--ghost" id="open-teams">团队</button>
+          <button type="button" class="button button--ghost" id="auth-logout">退出登录</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="chat-pane">
+      <header class="chat-header">
+        <button type="button" class="button button--ghost sidebar-toggle" id="toggle-sidebar" aria-label="显示侧边栏" aria-controls="sidebar" aria-expanded="true" title="显示 / 隐藏侧边栏">☰</button>
+        <span class="chat-header__spacer"></span>
+        <button type="button" class="button button--ghost" id="toggle-debug" aria-expanded="true" aria-controls="debug-pane">调试面板</button>
+      </header>
+
+      <div class="banner" id="banner" hidden>
+        <p class="banner__text" id="banner-text"></p>
+        <button type="button" class="link-button" id="banner-dismiss">关闭</button>
+      </div>
+
+      <section id="conversation-tasks" class="conversation-tasks" aria-label="会话任务" hidden></section>
+
+      <div class="messages" id="messages" aria-live="polite" data-empty="true"></div>
+
+      <form class="composer" id="composer-form">
+        <div class="composer__box">
+          <div class="composer__attachments" id="composer-attachments" aria-label="待发送附件" hidden></div>
+          <div class="composer__entry">
+            <button type="button" class="button button--ghost attach-button" id="attach-pdf" aria-label="添加 PDF 附件" title="添加 PDF">＋</button>
+            <label class="visually-hidden" for="composer-input">用户消息</label>
+            <textarea id="composer-input" rows="1" placeholder="给助手发消息…"></textarea>
+            <button type="submit" class="send-button" id="composer-send" aria-label="发送">
+            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" focusable="false">
+              <path d="M2.3 17.2 18 10.9c.9-.3.9-1.6 0-1.9L2.3 2.7c-.7-.3-1.4.4-1.2 1.2l1.6 4.9c.1.4.5.7.9.8l6.4.7-6.4.7c-.4.1-.8.4-.9.8l-1.6 4.9c-.2.8.5 1.5 1.2 1.2Z" fill="currentColor"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="composer__footer">
+          <span id="composer-hint"></span>
+          <span id="composer-counter"></span>
+        </div>
+      </form>
+    </main>
+
+    <aside class="debug-pane" id="debug-pane" aria-label="调试面板"></aside>
+  </div>
+
+  <dialog class="panel-dialog" id="teams-dialog" aria-labelledby="teams-title">
+    <div class="panel-dialog__body">
+      <header class="panel-dialog__header">
+        <h2 id="teams-title">团队</h2>
+        <form method="dialog"><button class="button button--ghost" aria-label="关闭团队">关闭</button></form>
+      </header>
+      <p id="teams-status" class="panel-message" role="status" hidden></p>
+      <form id="team-create-form" class="schedule-form">
+        <label class="field"><span class="field__label">团队名称</span>
+          <input name="name" maxlength="100" required>
+        </label>
+        <div class="resource-actions"><button class="button button--primary">创建团队</button></div>
+      </form>
+      <form id="team-invite-form" class="schedule-form task-detail-actions" hidden>
+        <label class="field"><span class="field__label" id="team-invite-label">邀请成员</span>
+          <input name="username" maxlength="128" placeholder="输入完整用户名" required>
+        </label>
+        <div class="resource-actions"><button class="button button--ghost">发送邀请</button></div>
+      </form>
+      <section class="task-history" aria-labelledby="team-invitations-title">
+        <h3 id="team-invitations-title">收到的邀请</h3>
+        <div id="team-invitations" class="resource-list"></div>
+      </section>
+    </div>
+  </dialog>
+
+  <dialog class="panel-dialog" id="workspace-dialog" aria-labelledby="workspace-title">
+    <div class="panel-dialog__body">
+      <header class="panel-dialog__header">
+        <h2 id="workspace-title">工作区</h2>
+        <form method="dialog"><button class="button button--ghost" aria-label="关闭工作区">关闭</button></form>
+      </header>
+      <div class="panel-dialog__toolbar">
+        <div class="view-selector" aria-label="文件范围">
+          <button type="button" class="button button--ghost" id="files-all" aria-pressed="true">全部文件</button>
+          <button type="button" class="button button--ghost" id="files-conversation" aria-pressed="false">本会话</button>
+        </div>
+        <button type="button" class="button" id="workspace-upload">上传 PDF</button>
+      </div>
+      <p class="panel-message" id="workspace-status" role="status" hidden></p>
+      <div class="composer__attachments" id="workspace-upload-state" aria-label="上传状态" hidden></div>
+      <div class="resource-list" id="workspace-files"></div>
+    </div>
+  </dialog>
+  <input type="file" id="pdf-picker" accept=".pdf,application/pdf" hidden>
+
+  <dialog class="panel-dialog" id="file-sharing" aria-labelledby="file-sharing-title">
+    <div class="panel-dialog__body">
+      <header class="panel-dialog__header">
+        <h2 id="file-sharing-title">共享 PDF</h2>
+        <form method="dialog"><button class="button button--ghost" aria-label="关闭共享设置">关闭</button></form>
+      </header>
+      <p class="panel-message" id="file-sharing-name"></p>
+      <fieldset class="task-fields" id="file-sharing-fields">
+        <div class="resource-actions">
+          <button type="button" class="button button--ghost" id="file-share-team">共享给整个团队</button>
+          <button type="button" class="button button--ghost" id="file-restore-private">恢复私有</button>
+        </div>
+        <form class="schedule-form" id="file-share-member">
+          <label class="field"><span class="field__label">搜索团队成员</span>
+            <input type="search" name="query" maxlength="64" autocomplete="off">
+          </label>
+          <label class="field"><span class="field__label">共享给指定成员</span>
+            <select name="member" required></select>
+          </label>
+          <div class="resource-actions"><button type="submit" class="button button--primary">共享给成员</button></div>
+        </form>
+        <div class="resource-list task-history" id="file-sharing-grants" aria-label="文件共享对象"></div>
+      </fieldset>
+      <p class="panel-message" id="file-sharing-status" role="status" hidden></p>
+    </div>
+  </dialog>
+
+  <dialog class="panel-dialog report-dialog" id="file-preview" aria-labelledby="report-title">
+    <div class="panel-dialog__body">
+      <header class="panel-dialog__header">
+        <h2 id="report-title">报告</h2>
+        <form method="dialog"><button class="button button--ghost" aria-label="关闭报告">关闭</button></form>
+      </header>
+      <p class="panel-message" id="report-status" role="status" hidden></p>
+      <div class="reply-content--markdown report-body" id="report-content"></div>
+    </div>
+  </dialog>
+
+  <dialog class="panel-dialog" id="schedules-dialog" aria-labelledby="schedules-title">
+    <div class="panel-dialog__body">
+      <header class="panel-dialog__header">
+        <h2 id="schedules-title">新建定时任务</h2>
+        <form method="dialog"><button class="button button--ghost" aria-label="关闭排期表单">关闭</button></form>
+      </header>
+      <form class="schedule-form" id="schedule-form">
+        <p class="panel-message" id="schedule-conversation"></p>
+        <label class="field" id="schedule-instruction-field"><span class="field__label">任务指令</span>
+          <textarea name="instruction" rows="3" maxlength="4000" required></textarea>
+        </label>
+        <div class="schedule-form__when">
+          <label class="field"><span class="field__label">每周</span>
+            <select name="weekday">
+              <option value="1">周一</option><option value="2">周二</option><option value="3">周三</option>
+              <option value="4">周四</option><option value="5" selected>周五</option>
+              <option value="6">周六</option><option value="7">周日</option>
+            </select>
+          </label>
+          <label class="field"><span class="field__label">时间</span>
+            <input type="time" name="local_time" value="09:00" required>
+          </label>
+          <label class="field"><span class="field__label">时区</span>
+            <select name="timezone" required></select>
+          </label>
+        </div>
+        <details class="schedule-attachments" id="schedule-attachments">
+          <summary>选择 PDF 附件</summary>
+          <p class="panel-message" id="schedule-file-status" role="status" hidden></p>
+          <div class="schedule-file-options" id="schedule-file-options"></div>
+        </details>
+        <p class="panel-message" id="schedule-form-status" role="status" hidden></p>
+        <div class="resource-actions">
+          <button type="submit" class="button button--primary" id="schedule-create">创建计划</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+  <dialog class="panel-dialog" id="task-proposal-dialog" aria-labelledby="task-proposal-title">
+    <div class="panel-dialog__body">
+      <header class="panel-dialog__header">
+        <h2 id="task-proposal-title">确认任务</h2>
+        <form method="dialog"><button class="button button--ghost" aria-label="关闭任务提议">关闭</button></form>
+      </header>
+      <p class="panel-message" id="task-proposal-status" role="status" hidden></p>
+      <form id="task-proposal-form" class="schedule-form" hidden>
+        <fieldset class="task-fields" id="task-proposal-fields">
+          <p class="panel-message" id="task-proposal-target">执行位置 · 新会话</p>
+          <label class="field"><span class="field__label">任务标题</span><input name="title" maxlength="120" required></label>
+          <label class="field"><span class="field__label">任务指令</span><textarea name="instruction" rows="6" maxlength="4000" required></textarea></label>
+          <label class="field"><span class="field__label">执行方式</span>
+            <select name="mode"><option value="immediate">立即执行</option><option value="weekly">每周执行</option></select>
+          </label>
+          <div class="schedule-form__when" id="task-proposal-weekly" hidden>
+            <label class="field"><span class="field__label">每周</span>
+              <select name="weekday">
+                <option value="1">周一</option><option value="2">周二</option><option value="3">周三</option>
+                <option value="4">周四</option><option value="5">周五</option><option value="6">周六</option><option value="7">周日</option>
+              </select>
+            </label>
+            <label class="field"><span class="field__label">时间</span><input name="local_time" type="time" value="09:00"></label>
+            <label class="field"><span class="field__label">时区</span><select name="timezone"></select></label>
+          </div>
+          <p class="panel-message" id="task-proposal-next" hidden></p>
+          <div class="field"><span class="field__label">PDF 附件</span>
+            <div class="schedule-file-options" id="task-proposal-files"></div>
+          </div>
+        </fieldset>
+        <div class="resource-actions">
+          <button type="button" class="button button--ghost" id="task-proposal-reject">拒绝</button>
+          <button type="submit" class="button button--ghost" id="task-proposal-save">保存修改</button>
+          <button type="button" class="button button--primary" id="task-proposal-confirm">确认</button>
+          <button type="button" class="button button--primary" id="task-proposal-open">查看任务会话</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+  <dialog class="panel-dialog" id="task-detail-dialog" aria-labelledby="task-detail-title">
+    <div class="panel-dialog__body">
+      <header class="panel-dialog__header">
+        <h2 id="task-detail-title">任务详情</h2>
+        <form method="dialog"><button class="button button--ghost" aria-label="关闭任务详情">关闭</button></form>
+      </header>
+      <p class="panel-message" id="task-detail-status" role="status" hidden></p>
+      <div id="task-detail-content" hidden>
+        <div class="resource-actions task-detail-actions">
+          <button type="button" class="button button--ghost" id="task-detail-open">查看任务会话</button>
+          <button type="button" class="button button--primary" id="task-detail-run">立即运行</button>
+        </div>
+        <form class="schedule-form" id="task-detail-form">
+          <fieldset class="task-fields" id="task-detail-fields">
+            <label class="field"><span class="field__label">任务标题</span><input name="title" maxlength="120" required></label>
+            <label class="field"><span class="field__label">任务指令</span><textarea name="instruction" rows="4" maxlength="4000" required></textarea></label>
+            <details><summary>编辑 PDF 附件</summary><div class="schedule-file-options" id="task-detail-files"></div></details>
+          </fieldset>
+          <button type="submit" class="button button--ghost" id="task-detail-save">保存任务</button>
+        </form>
+        <section class="task-schedule" id="task-schedule" aria-labelledby="task-schedule-title" hidden>
+          <h3 id="task-schedule-title">定时计划</h3>
+          <p class="panel-message" id="task-detail-schedule"></p>
+          <div class="resource-actions">
+            <button type="button" class="button button--ghost" id="task-schedule-edit">编辑排期</button>
+            <button type="button" class="button button--ghost" id="task-schedule-disable">停用</button>
+            <button type="button" class="button button--ghost" id="task-schedule-delete">删除定时任务</button>
+          </div>
+        </section>
+        <section class="task-history" aria-labelledby="task-history-title">
+          <h3 id="task-history-title">运行历史</h3>
+          <div id="task-run-history"></div>
+        </section>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>
