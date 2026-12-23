@@ -3,6 +3,8 @@ from alembic import command
 from alembic.config import Config
 from app.db.run_lease import lock_expired_run, lock_next_conversation
 from app.db.schema import SCHEMA_REVISION, database_engine, runs
+from app.db.store import Store
+from app.seed import seed_identities
 from conftest import ROOT, database_settings, migrate
 
 QUEUE = "runs_queued_conversation_idx"
@@ -80,17 +82,23 @@ async def check_plans(db):
 
 
 async def test_run_queue_indexes_round_trip_and_plans(tmp_path):
-    settings = await database_settings(tmp_path)
+    settings = await database_settings(tmp_path, seed=False)
     engine = database_engine(settings.database_url, settings.database_schema)
     try:
         async with engine.begin() as db:
             await check_indexes(db, True)
             await db.run_sync(downgrade)
             await check_indexes(db, False)
-            await seed_queue(db)
         async with engine.begin() as db:
             await db.run_sync(migrate)
             await check_indexes(db, True)
+        store = Store(settings.database_url, settings.database_schema)
+        try:
+            await seed_identities(store)
+        finally:
+            await store.close()
+        async with engine.begin() as db:
+            await seed_queue(db)
         # Populate the visibility map so the planner can cost index-only scans.
         async with engine.connect() as db:
             await db.execution_options(isolation_level="AUTOCOMMIT")

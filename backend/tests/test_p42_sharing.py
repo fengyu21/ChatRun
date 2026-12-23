@@ -328,7 +328,8 @@ async def test_revoked_tool_output_is_removed_only_on_the_wire(tmp_path, mode):
             upstream.release["retry"].set()
         else:
             await worker.kill()
-            await h.worker("b")
+            # Only the killed worker needs a short lease. Avoid a second expiry on cold start.
+            await h.worker("b", P32_LEASE_SECONDS="12")
         result = await terminal(b, run_id)
         assert result["state"] == "succeeded", result
         denial = await send_chat(b, chat, "explicit", target)
@@ -643,10 +644,11 @@ async def test_grant_sources_resources_and_offline_tasks(tmp_path):
         assert (await b[0].get(content)).status_code == 401
         await after_revoke.kill()
         with pytest.raises(
-            sa.exc.DBAPIError, match="Cannot downgrade after enabling the new chat protocol"
+            sa.exc.DBAPIError, match="Cannot downgrade 0026 with object-backed reports"
         ):
             async with h.store.transaction() as db:
                 await db.run_sync(migrate, "0014_teams")
+        await h.store.check_schema()
         assert (await restore(a, file_id)).status_code == 204
 
 

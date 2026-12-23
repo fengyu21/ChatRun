@@ -83,7 +83,20 @@ def test_runtime_defaults_match_example_and_dataclass(monkeypatch):
         if key.startswith(("P0", "P1_", "P2_", "P32_", "P33_", "P41_", "P45_")):
             monkeypatch.setenv(key, value)
     example = Settings.from_env()
-    assert replace(example, file_root=root / example.file_root) == runtime
+    assert example.file_root == Path("data/r1")
+    assert example.s3 and example.s3.bucket == "chatrun-r1" and example.s3.prefix == "r1/"
+    assert example.redis_url == "redis://127.0.0.1:16379/0"
+    assert example.redis_prefix == "chatrun_r1"
+    assert (
+        replace(
+            example,
+            file_root=runtime.file_root,
+            s3=None,
+            redis_url=runtime.redis_url,
+            redis_prefix=runtime.redis_prefix,
+        )
+        == runtime
+    )
 
 
 def test_override_runtime_limits(monkeypatch):

@@ -30,8 +30,12 @@ from app.run_publisher import PublishLease, RunPublisher, active_publisher
 from app.service import RunService
 from app.stream_protocol import WorkerEvent
 from app.task_proposals import register_create_task
+from app.workspace import pdf_cache
+from app.workspace.cache_dirs import CacheDirectories
 from app.workspace.document_tools import register_document_tools
-from app.workspace.storage import Workspace
+from app.workspace.io import disk_call
+from app.workspace.reports import ReportVerificationPending
+from app.workspace.storage import open_workspace
 
 logger = logging.getLogger(__name__)
 DATABASE_ERRORS = (sa.exc.SQLAlchemyError, OSError, TimeoutError)
@@ -44,6 +48,7 @@ class Worker:
     def __init__(self, store, agent, settings, *, worker_id=None):
         self.store, self.agent, self.settings = store, agent, settings
         self.id = worker_id or f"worker_{os.getpid()}_{uuid4().hex}"
+        self.cache_dirs = CacheDirectories(settings.file_root, settings.pdf_cache_retention)
         self.stopping = asyncio.Event()
         self.slots = asyncio.BoundedSemaphore(settings.worker_concurrency)
         self.active: dict[asyncio.Task, RunLease] = {}
@@ -87,6 +92,7 @@ class Worker:
                 *(self._handoff(task, lease) for task, lease in pending.items()),
                 return_exceptions=True,
             )
+            await disk_call(self.cache_dirs.close)
             logger.info("Worker stopped worker_id=%s", self.id)
 
     async def _database(self, operation, *args):
@@ -182,6 +188,9 @@ class Worker:
                         self.store.renew_lease, lease, self.settings.lease_seconds
                     )
                 except DATABASE_ERRORS as exc:
+                    # Rollback can replace cancellation with a database error.
+                    if asyncio.current_task().cancelling():
+                        raise asyncio.CancelledError from None
                     logger.warning(
                         "Renew uncertain run_id=%s worker_id=%s token=%s error=%s",
                         lease.run_id,
@@ -218,6 +227,9 @@ class Worker:
                 if await self._database(self.store.cancellation_requested, lease):
                     return
             except DATABASE_ERRORS as exc:
+                # Rollback can replace cancellation with a database error.
+                if asyncio.current_task().cancelling():
+                    raise asyncio.CancelledError from None
                 logger.warning(
                     "Cancel check deferred run_id=%s error=%s",
                     lease.run_id,
@@ -319,9 +331,19 @@ class Worker:
                 remaining = await self._database(self.store.execution_time_left, lease)
             timer = asyncio.timeout(remaining)
             try:
-                async with timer:
+                async with (
+                    pdf_cache.execution(self.cache_dirs, lease, self.settings.pdf_cache_bytes),
+                    timer,
+                ):
                     await self.agent.execute(run, allowed.wait, visible)
-            except TimeoutError:
+            except (TimeoutError, sa.exc.PendingRollbackError) as exc:
+                # SQLAlchemy can replace CancelledError during transaction teardown.
+                # Preserve an outstanding handoff cancellation even if the timer fired.
+                if (
+                    isinstance(exc, sa.exc.PendingRollbackError)
+                    and asyncio.current_task().cancelling()
+                ):
+                    raise asyncio.CancelledError from exc
                 if not timer.expired():
                     raise
                 # Recheck the database clock before settling a local timer. The database
@@ -356,6 +378,7 @@ class Worker:
                     sa.exc.DisconnectionError,
                     sa.exc.TimeoutError,
                     TimeoutError,
+                    ReportVerificationPending,
                 ),
             ) or (isinstance(exc, sa.exc.DBAPIError) and exc.connection_invalidated)
             if ambiguous:
@@ -405,15 +428,22 @@ class Worker:
                     await asyncio.sleep(self._backoff(attempt))
 
     async def _cleanup(self):
-        while True:
+        while not self.stopping.is_set():
             try:
-                await self.store.workspace.collect("cleanup")
-                await self.store.workspace.collect_deleted()
-            except DATABASE_ERRORS as exc:
+                await self.store.workspace.cleanup.collect_deleted()
+                if not self.stopping.is_set():
+                    await self.store.workspace.cleanup.collect_uploads()
+            except Exception as exc:
                 logger.warning(
                     "Cleanup deferred worker_id=%s error=%s", self.id, type(exc).__name__
                 )
-            await asyncio.sleep(self.settings.repair_interval)
+            if not self.stopping.is_set():
+                try:
+                    await disk_call(self.cache_dirs.maintain)
+                except OSError as exc:
+                    logger.warning("Cache scan deferred: %s", type(exc).__name__)
+                if not self.stopping.is_set():
+                    await asyncio.sleep(self.settings.repair_interval)
 
 
 @asynccontextmanager
@@ -463,8 +493,11 @@ async def serve():
     previous = {sig: signal.signal(sig, stop) for sig in signals}
     try:
         await store.check_schema()
-        store.workspace = Workspace(store, settings)
-        async with open_redis_streams(settings) as streams:
+        async with (
+            open_workspace(store, settings) as workspace,
+            open_redis_streams(settings) as streams,
+        ):
+            store.workspace = workspace
             store.streams = streams
             async with running_worker(store, settings) as worker:
                 listener = asyncio.create_task(stopping.wait())

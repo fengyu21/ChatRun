@@ -4,7 +4,9 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import create_async_engine
 
-SCHEMA_REVISION = "0023_run_queue_indexes"
+from app.contracts import DEFAULT_FILE_QUOTA_BYTES
+
+SCHEMA_REVISION = "0026_report_objects"
 metadata = sa.MetaData()
 history_sequence = sa.Sequence("messages_history_seq", metadata=metadata, cache=1)
 RUN_TRIGGERS = "trigger IN ('message','schedule','task','rerun')"
@@ -439,7 +441,8 @@ files = sa.Table(
     sa.Column("name", sa.Text, nullable=False),
     sa.Column("media_type", sa.Text, nullable=False),
     sa.Column("size_bytes", sa.BigInteger, nullable=False),
-    sa.Column("storage_key", sa.Text, nullable=False, unique=True),
+    sa.Column("upload_attempt", sa.Text, unique=True),
+    sa.Column("upload_deadline", sa.DateTime(timezone=True)),
     sa.Column("state", sa.Text, nullable=False),
     sa.Column("kind", sa.Text, nullable=False),
     sa.Column("upload_key", sa.Text),
@@ -451,12 +454,24 @@ files = sa.Table(
     sa.UniqueConstraint("id", "tenant_id", "user_id"),
     sa.UniqueConstraint("id", "tenant_id", name="files_id_tenant_key"),
     sa.UniqueConstraint("tenant_id", "user_id", "upload_key"),
+    sa.CheckConstraint(
+        "(kind = 'upload' AND artifact_sha256 IS NULL "
+        "AND sha256 ~ '^[0-9a-f]{64}$' AND "
+        "((upload_attempt IS NULL AND upload_deadline IS NULL) OR "
+        "(state = 'uploading' AND upload_attempt IS NOT NULL AND upload_deadline IS NOT NULL))) "
+        "OR (kind = 'artifact' AND artifact_sha256 IS NOT NULL "
+        "AND artifact_sha256 ~ '^[0-9a-f]{64}$' "
+        "AND upload_attempt IS NULL AND upload_deadline IS NULL)",
+        name="file_storage",
+    ),
     sa.CheckConstraint("size_bytes > 0", name="file_size"),
     sa.CheckConstraint(
         "(kind = 'upload' AND state IN ('uploading','ready') "
         "AND upload_key IS NOT NULL AND sha256 IS NOT NULL AND run_id IS NULL AND step_id IS NULL) "
-        "OR (kind = 'artifact' AND state IN ('staged','ready','cleanup') "
-        "AND upload_key IS NULL AND sha256 IS NULL AND run_id IS NOT NULL AND step_id IS NOT NULL)",
+        "OR (kind = 'artifact' "
+        "AND upload_key IS NULL AND sha256 IS NULL "
+        "AND ((state IN ('staged','ready') AND run_id IS NOT NULL AND step_id IS NOT NULL) "
+        "OR (state = 'deleted' AND run_id IS NULL AND step_id IS NULL)))",
         name="file_origin",
     ),
     sa.ForeignKeyConstraint(
@@ -467,7 +482,59 @@ files = sa.Table(
         ["steps.id", "steps.run_id", "steps.tenant_id", "steps.user_id"],
     ),
 )
+sa.Index(
+    "files_upload_due",
+    files.c.upload_deadline,
+    files.c.id,
+    postgresql_where=files.c.state == "uploading",
+)
 sa.Index("files_run_idx", files.c.run_id)
+
+workspace_quotas = sa.Table(
+    "workspace_quotas",
+    metadata,
+    sa.Column("tenant_id", sa.Text, primary_key=True),
+    sa.Column("user_id", sa.Text, primary_key=True),
+    sa.Column("quota_bytes", sa.BigInteger, nullable=False),
+    sa.Column("allocated_bytes", sa.BigInteger, nullable=False, server_default="0"),
+    sa.CheckConstraint("quota_bytes >= 0 AND allocated_bytes >= 0", name="quota_nonnegative"),
+    sa.ForeignKeyConstraint(
+        ["tenant_id", "user_id"], ["memberships.tenant_id", "memberships.user_id"]
+    ),
+)
+
+file_objects = sa.Table(
+    "file_objects",
+    metadata,
+    sa.Column("id", sa.Text, primary_key=True),
+    sa.Column("file_id", sa.Text, sa.ForeignKey("files.id"), nullable=False),
+    sa.Column("storage_key", sa.Text, nullable=False, unique=True),
+    sa.Column("size_bytes", sa.BigInteger, nullable=False),
+    sa.Column("sha256", sa.Text, nullable=False),
+    sa.Column("state", sa.Text, nullable=False),
+    sa.Column(
+        "created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    ),
+    sa.Column("cleanup_after", sa.DateTime(timezone=True)),
+    sa.CheckConstraint("storage_key <> ''", name="object_key"),
+    sa.CheckConstraint("size_bytes > 0", name="object_size"),
+    sa.CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="object_digest"),
+    sa.CheckConstraint("state IN ('writing','available','active','cleanup')", name="object_state"),
+)
+sa.Index("objects_file_idx", file_objects.c.file_id)
+sa.Index(
+    "objects_active_idx",
+    file_objects.c.file_id,
+    unique=True,
+    postgresql_where=file_objects.c.state == "active",
+)
+sa.Index(
+    "objects_cleanup_idx",
+    file_objects.c.cleanup_after,
+    file_objects.c.id,
+    postgresql_where=file_objects.c.state == "cleanup",
+)
+
 file_read_grants = sa.Table(
     "file_read_grants",
     metadata,
@@ -505,19 +572,6 @@ sa.Index(
     unique=True,
     postgresql_where=files.c.artifact_sha256.is_not(None),
 )
-
-file_cleanup = sa.Table(
-    "file_cleanup",
-    metadata,
-    sa.Column("storage_key", sa.Text, primary_key=True),
-    sa.Column("id", sa.Text, nullable=False),
-    sa.Column("tenant_id", sa.Text, nullable=False),
-    sa.Column("user_id", sa.Text, nullable=False),
-    sa.Column("run_id", sa.Text, nullable=False),
-    sa.Column("size_bytes", sa.BigInteger, nullable=False),
-    sa.CheckConstraint("size_bytes > 0", name="file_cleanup_size"),
-)
-sa.Index("file_cleanup_owner_idx", file_cleanup.c.tenant_id, file_cleanup.c.user_id)
 
 
 def _file_refs(name, parent):
@@ -830,7 +884,9 @@ sa.Index(
 sa.Index("memory_receipts_run_idx", memory_receipts.c.run_id)
 
 
-def database_engine(database_url: str, schema: str = "public"):
+def database_engine(
+    database_url: str, schema: str = "public", *, quota_bytes: int = DEFAULT_FILE_QUOTA_BYTES
+):
     if not database_url:
         raise ValueError("DATABASE_URL is required")
     url = sa.make_url(database_url)
@@ -850,6 +906,7 @@ def database_engine(database_url: str, schema: str = "public"):
         connect_args={
             "timeout": 10,
             "command_timeout": 10,
-            "server_settings": {"search_path": schema},
+            # The membership INSERT trigger snapshots the configured limit once per owner.
+            "server_settings": {"search_path": schema, "chatrun.quota_bytes": str(quota_bytes)},
         },
     )

@@ -24,5 +24,25 @@ services:
       interval: 3s
       timeout: 2s
       retries: 20
+  s3:
+    profiles: ["s3"]
+    image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        : "$${RUSTFS_ACCESS_KEY:?Inject R11_ACCESS}"
+        : "$${RUSTFS_SECRET_KEY:?Inject R11_SECRET}"
+        exec /etc/rustfs/entrypoint.sh rustfs
+    environment:
+      RUSTFS_ACCESS_KEY: ${R11_ACCESS:-}
+      RUSTFS_SECRET_KEY: ${R11_SECRET:-}
+      RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_VOLUMES: /data
+    ports:
+      - "127.0.0.1:${R11_PORT:-19011}:9000"
+    volumes:
+      - object-data:/data
 volumes:
+  object-data:
   postgres-data:

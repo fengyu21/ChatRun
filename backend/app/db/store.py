@@ -21,11 +21,18 @@ from app.auth import (
     live_login,
     subscription_active,
 )
-from app.contracts import TERMINAL_STATES, ExecutionError, ModelResponse, RunError, ToolResult
+from app.contracts import (
+    DEFAULT_FILE_QUOTA_BYTES,
+    TERMINAL_STATES,
+    ExecutionError,
+    ModelResponse,
+    RunError,
+    ToolResult,
+)
+from app.db import file_repository as attachments_db
+from app.db import report_repository
 from app.db.authorization_audit import (
-    WRITE_ERRORS,
-    file_audit_id,
-    log_access_write_error,
+    audit_document_result,
     write_event,
 )
 from app.db.chat_history import (
@@ -35,7 +42,9 @@ from app.db.chat_history import (
     next_history_seq,
 )
 from app.db.execution import frozen_run_limits, interrupted
-from app.db.file_access import attachable_document, readable_file, shareable_pdf
+from app.db.resources import AttachmentUnavailable as AttachmentUnavailable
+from app.db.resources import ResourceNotFound as ResourceNotFound
+from app.db.resources import owner_scope
 from app.db.run_lease import (
     CANCEL_CHANNEL,
     EXECUTION_TIMEOUT,
@@ -55,13 +64,10 @@ from app.db.run_lease import (
 from app.db.schema import (
     SCHEMA_REVISION,
     appendable_chat,
-    authorization_audit,
     context_checkpoints,
     conversations,
     database_engine,
     deleted_schedule_keys,
-    file_cleanup,
-    files,
     idempotency_keys,
     login_sessions,
     memberships,
@@ -72,7 +78,6 @@ from app.db.schema import (
     runs,
     schedules,
     steps,
-    task_files,
     task_proposals,
     tasks,
 )
@@ -81,17 +86,6 @@ from app.run_publisher import active_publisher
 from app.stream_protocol import WorkerEvent
 
 logger = logging.getLogger(__name__)
-FILE_SUMMARY_FIELDS = ("id", "name", "media_type", "size_bytes", "kind", "run_id")
-
-
-class ResourceNotFound(Exception):
-    pass
-
-
-class AttachmentUnavailable(ResourceNotFound):
-    def __init__(self, file_ids=()):
-        super().__init__()
-        self.file_ids = tuple(sorted(file_ids))
 
 
 class IdempotencyConflict(Exception):
@@ -123,10 +117,6 @@ def encode(value) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
-def file_summary(row):
-    return {key: row.get(key) for key in FILE_SUMMARY_FIELDS}
-
-
 def public_error(error):
     if error and error["code"] in {"worker_lease_expired", "worker_shutdown"}:
         return error | {"code": "worker_interrupted"}
@@ -145,8 +135,16 @@ def run_origin(row):
 
 
 class Store:
+    _scope = staticmethod(owner_scope)
+
     def __init__(self, database_url: str, schema: str = "public", *, execution_settings=None):
-        self.engine = database_engine(database_url, schema)
+        self.engine = database_engine(
+            database_url,
+            schema,
+            quota_bytes=execution_settings.file_quota_bytes
+            if execution_settings
+            else DEFAULT_FILE_QUOTA_BYTES,
+        )
         self.workspace = None
         self.streams = None
         self.execution_settings = execution_settings
@@ -307,11 +305,6 @@ class Store:
         )
 
     @staticmethod
-    def _scope(table, auth):
-        auth.require_membership()
-        return sa.and_(table.c.tenant_id == auth.tenant_id, table.c.user_id == auth.user_id)
-
-    @staticmethod
     def _resource(row, auth=None):
         if row is None or (auth is not None and not can(auth, row)):
             raise ResourceNotFound()
@@ -389,29 +382,7 @@ class Store:
                 )
             )
             run_ids = sa.select(runs.c.id).where(in_conversation(runs))
-            source_files = sa.and_(self._scope(files, auth), files.c.run_id.in_(run_ids))
-            report_ids = sa.select(files.c.id).where(source_files)
-            for refs in (message_files, run_files, task_files):
-                # 本会话的引用及其他会话对本会话报告的引用都随删除解除。
-                await db.execute(
-                    refs.delete().where(
-                        self._scope(refs, auth),
-                        sa.or_(
-                            refs.c.conversation_id == conversation_id,
-                            refs.c.file_id.in_(report_ids),
-                        ),
-                    )
-                )
-            deleted = await db.execute(
-                files.delete()
-                .where(source_files)
-                .returning(
-                    *(files.c[name] for name in file_cleanup.c.keys()),
-                )
-            )
-            cleanup = [dict(row) for row in deleted.mappings()]
-            if cleanup:
-                await db.execute(file_cleanup.insert(), cleanup)
+            cleanup = await attachments_db.detach_conversation(db, auth, conversation_id, run_ids)
             await db.execute(messages.delete().where(in_conversation(messages)))
             for child in (run_events, idempotency_keys, steps):
                 await db.execute(
@@ -429,7 +400,7 @@ class Store:
                     conversations.c.id == conversation_id,
                 )
             )
-        return [row["storage_key"] for row in cleanup]
+        return cleanup
 
     async def list_conversations(self, auth):
         own_messages = sa.and_(
@@ -534,20 +505,10 @@ class Store:
             if limit is not None:
                 query = query.limit(limit)
             rows = (await db.execute(query)).mappings().all()
-            refs = (
-                await db.execute(
-                    sa.select(message_files.c.message_id, files.c.id)
-                    .join(files, files.c.id == message_files.c.file_id)
-                    .where(
-                        message_files.c.conversation_id == conversation_id,
-                        self._scope(message_files, auth),
-                        message_files.c.message_id.in_(row["id"] for row in rows),
-                        readable_file(auth),
-                    )
-                    .order_by(files.c.created_at, files.c.id)
-                )
-            ).all()
-            products = await self._artifacts(db, auth, [m["run_id"] for m in rows])
+            refs = await attachments_db.message_attachments(
+                db, auth, conversation_id, [row["id"] for row in rows]
+            )
+            products = await attachments_db.artifacts(db, auth, [m["run_id"] for m in rows])
         attachments = {}
         for message_id, file_id in refs:
             attachments.setdefault(message_id, []).append(file_id)
@@ -640,8 +601,8 @@ class Store:
                 )
                 .with_for_update()
             )
-            await self.lock_file_refs(db, auth, explicit)
-            await self.resolve_files(db, auth, explicit, check_membership=False)
+            await attachments_db.lock_file_refs(db, auth, explicit)
+            await attachments_db.resolve_files(db, auth, explicit, check_membership=False)
             message_id = new_id("msg")
             owner["conversation_id"] = conversation_id
             if run_id is None:
@@ -670,7 +631,7 @@ class Store:
                     submitted_attachment_ids=explicit,
                 )
             )
-            await self.snapshot_files(db, owner, message_files, message_id, explicit)
+            await attachments_db.snapshot_files(db, owner, message_files, message_id, explicit)
             return dict(message_id=message_id, conversation_id=conversation_id)
 
         for conflict in range(3):
@@ -794,53 +755,6 @@ class Store:
             latest_message_id=latest.message_id if latest else None,
         )
 
-    async def _artifacts(self, db, auth, run_ids):
-        products = {}
-        rows = (
-            await db.execute(
-                sa.select(*(files.c[key] for key in FILE_SUMMARY_FIELDS))
-                .where(
-                    self._scope(files, auth),
-                    files.c.state == "ready",
-                    files.c.run_id.in_(run_ids),
-                )
-                .order_by(files.c.created_at, files.c.id)
-            )
-        ).mappings()
-        for row in rows:
-            products.setdefault(row["run_id"], []).append(file_summary(row))
-        return products
-
-    async def resolve_files(self, db, auth, ids, *, check_membership=True):
-        if not ids:
-            return []
-        rows = (
-            await db.execute(
-                sa.select(files).where(
-                    readable_file(auth, check_membership=check_membership),
-                    attachable_document(),
-                    files.c.id.in_(ids),
-                )
-            )
-        ).mappings()
-        by_id = {row["id"]: row for row in rows}
-        if missing := set(ids) - by_id.keys():
-            raise AttachmentUnavailable(missing)
-        return [dict(by_id[file_id]) for file_id in dict.fromkeys(ids)]
-
-    @staticmethod
-    async def snapshot_files(db, owner, table, parent_id, file_ids, *, keep_existing=False):
-        if file_ids:
-            statement = insert(table).on_conflict_do_nothing() if keep_existing else table.insert()
-            await db.execute(
-                statement,
-                [
-                    {key: owner[key] for key in ("tenant_id", "user_id", "conversation_id")}
-                    | {"file_id": file_id, table.primary_key.columns.keys()[0]: parent_id}
-                    for file_id in file_ids
-                ],
-            )
-
     @staticmethod
     def pending_chat_inputs(run_id):
         return (
@@ -863,74 +777,8 @@ class Store:
                 )
             ).mappings()
         ]
-        refs = {message["id"]: [] for message in pending}
-        if refs:
-            read = (
-                sa.select(files, message_files.c.message_id)
-                .join(
-                    message_files,
-                    message_files.c.file_id == files.c.id,
-                )
-                .where(
-                    self._scope(message_files, auth),
-                    message_files.c.message_id.in_(refs),
-                    readable_file(auth, check_membership=False),
-                    attachable_document(),
-                )
-            )
-            for row in (await db.execute(read)).mappings():
-                refs[row["message_id"]].append(dict(row))
+        refs = await attachments_db.pending_attachments(db, auth, pending)
         return [(message, refs[message["id"]]) for message in pending]
-
-    async def inherited_chat_files(self, db, run):
-        auth = AuthContext(run["user_id"], run["tenant_id"], (run["tenant_id"],))
-        conv = run["conversation_id"]
-        already_attached = sa.select(run_files.c.file_id).where(run_files.c.run_id == run["id"])
-        inherited = (
-            sa.select(message_files.c.file_id)
-            .join(
-                messages,
-                messages.c.id == message_files.c.message_id,
-            )
-            .where(
-                self._scope(messages, auth),
-                messages.c.conversation_id == conv,
-                messages.c.history_seq <= run["history_cutoff"],
-            )
-        )
-        dedicated = self._dedicated_task_ids(auth, conv)
-        confirmed = sa.select(task_files.c.file_id).where(
-            self._scope(task_files, auth),
-            task_files.c.task_id.in_(dedicated),
-        )
-        completed = (
-            sa.select(run_files.c.file_id)
-            .join(runs, runs.c.id == run_files.c.run_id)
-            .join(
-                messages,
-                sa.and_(messages.c.run_id == runs.c.id, messages.c.role == "assistant"),
-            )
-            .where(
-                self._scope(run_files, auth),
-                runs.c.task_id.in_(dedicated),
-                runs.c.state == "succeeded",
-                messages.c.history_seq <= run["history_cutoff"],
-            )
-        )
-        matching = inherited.union_all(confirmed, completed)
-        return [
-            dict(row)
-            for row in (
-                await db.execute(
-                    sa.select(files).where(
-                        readable_file(auth, check_membership=False),
-                        shareable_pdf(),
-                        files.c.id.in_(matching),
-                        files.c.id.not_in(already_attached),
-                    )
-                )
-            ).mappings()
-        ]
 
     async def prepare_chat_inputs(self, run):
         async with self.engine.connect() as connection:
@@ -938,19 +786,9 @@ class Store:
             async with db.begin():
                 if not await execution_member_active(db, run):
                     raise ExecutionError(MEMBERSHIP_INACTIVE)
-                return await self.read_chat_inputs(db, run), await self.inherited_chat_files(
-                    db, run
-                )
-
-    @staticmethod
-    async def lock_file_refs(db, auth, file_ids):
-        if file_ids:
-            await db.execute(
-                sa.select(files.c.id)
-                .where(files.c.id.in_(file_ids), readable_file(auth, check_membership=False))
-                .order_by(files.c.id)
-                .with_for_update(read=True)
-            )
+                pending = await self.read_chat_inputs(db, run)
+                inherited = await attachments_db.inherited_chat_files(db, run)
+                return pending, inherited
 
     async def consume_chat_inputs(self, db, run, step_id, expected, inherited, existing):
         if not await execution_member_active(db, run):
@@ -959,13 +797,13 @@ class Store:
         locked_files = set(inherited).union(*expected.values())
         # 与撤权共用文件行。锁后用新语句读取权限，不持锁发送请求。
         auth = AuthContext(run["user_id"], run["tenant_id"], (run["tenant_id"],))
-        await self.lock_file_refs(db, auth, locked_files | existing)
+        await attachments_db.lock_file_refs(db, auth, locked_files | existing)
         actual = {
             message["id"]: {row["id"] for row in rows}
             for message, rows in await self.read_chat_inputs(db, run, limit=len(selected))
         }
-        current = {row["id"] for row in await self.inherited_chat_files(db, run)}
-        attached = await self.workspace.run_documents(run, check_membership=False, db=db)
+        current = {row["id"] for row in await attachments_db.inherited_chat_files(db, run)}
+        attached = await attachments_db.run_documents(db, run, check_membership=False)
         if (
             list(actual) != selected
             or actual != expected
@@ -973,7 +811,7 @@ class Store:
             or {row["id"] for row in attached} != existing
         ):
             raise ChatInputsChanged()
-        await self.snapshot_files(
+        await attachments_db.snapshot_files(
             db, run, run_files, run["id"], sorted(locked_files), keep_existing=True
         )
         for message_id in selected:
@@ -987,19 +825,6 @@ class Store:
             )
         if selected:
             await self._event(db, run["id"], "inputs.applied", {"message_ids": selected}, step_id)
-
-    async def _input_files(self, db, message_ids):
-        return (
-            (
-                await db.execute(
-                    sa.select(message_files.c.file_id)
-                    .where(message_files.c.message_id.in_(message_ids))
-                    .distinct()
-                )
-            )
-            .scalars()
-            .all()
-        )
 
     async def finish_chat_inputs(self, db, run, *, transfer):
         if run["trigger"] != "message" or not transfer:
@@ -1131,7 +956,7 @@ class Store:
             .mappings()
             .one()
         )
-        await self.snapshot_files(db, owner, run_files, run_id, file_ids)
+        await attachments_db.snapshot_files(db, owner, run_files, run_id, file_ids)
         data = dict(state="queued", trigger=trigger, message_id=row["input_message_id"])
         data.update(run_origin(row))
         if trigger in {"task", "rerun"}:
@@ -1180,7 +1005,9 @@ class Store:
         async with self.engine.connect() as db:
             row = await self.owned_run(db, auth, run_id)
             products = (
-                await self._artifacts(db, auth, [run_id]) if row["state"] == "succeeded" else {}
+                await attachments_db.artifacts(db, auth, [run_id])
+                if row["state"] == "succeeded"
+                else {}
             )
             return self.public_run(row, products.get(run_id))
 
@@ -1205,7 +1032,9 @@ class Store:
                     )
                     await db.execute(sa.select(sa.func.pg_notify(CANCEL_CHANNEL, run_id)))
             products = (
-                await self._artifacts(db, auth, [run_id]) if row["state"] == "succeeded" else {}
+                await attachments_db.artifacts(db, auth, [run_id])
+                if row["state"] == "succeeded"
+                else {}
             )
             return self.public_run(row, products.get(run_id))
 
@@ -1234,7 +1063,7 @@ class Store:
             .order_by(runs.c.created_at.desc(), runs.c.id)
         )
         rows = (await db.execute(query)).mappings().all()
-        products = await self._artifacts(db, auth, [row["id"] for row in rows])
+        products = await attachments_db.artifacts(db, auth, [row["id"] for row in rows])
         return [self.public_run(row, products.get(row["id"])) for row in rows]
 
     async def read_events(self, auth, run_id, after, limit=100):
@@ -1461,13 +1290,6 @@ class Store:
             run["history_cutoff"],
         )
 
-    def _dedicated_task_ids(self, auth, conversation_id):
-        return sa.select(task_proposals.c.result["task_id"].astext).where(
-            self._scope(task_proposals, auth),
-            task_proposals.c.status == "confirmed",
-            task_proposals.c.result["conversation_id"].astext == conversation_id,
-        )
-
     async def latest_task_input(self, db, run, cutoff):
         auth = AuthContext(run["user_id"], run["tenant_id"], (run["tenant_id"],))
         # 取该轮截止位置之前已回复的最新任务快照，任务后续编辑不会改写它。
@@ -1480,7 +1302,7 @@ class Store:
                 messages.c.conversation_id == run["conversation_id"],
                 order <= cutoff,
                 messages.c.role == "assistant",
-                runs.c.task_id.in_(self._dedicated_task_ids(auth, run["conversation_id"])),
+                runs.c.task_id.in_(attachments_db.dedicated_task_ids(auth, run["conversation_id"])),
             )
             .order_by(order.desc())
             .limit(1)
@@ -1680,13 +1502,23 @@ class Store:
                         steps.c.state == "running",
                     )
                     .values(**values)
-                    .returning(steps.c.tenant_id, steps.c.user_id, steps.c.attempt)
+                    .returning(
+                        steps.c.tenant_id, steps.c.user_id, steps.c.attempt, steps.c.tool_name
+                    )
                 )
             )
             .mappings()
             .first()
         )
+        if (
+            isinstance(output, ToolResult)
+            and output.name == "create_report"
+            and (step is None or step["tool_name"] != "create_report")
+        ):
+            raise interrupted()
         if step is not None:
+            if step["tool_name"] == "create_report" and state == "succeeded":
+                await report_repository.confirm_step(db, run_id, step_id)
             data = dict(state=state, error=public_error(error_data))
             if observation is not None:
                 data["observation"] = observation
@@ -1697,53 +1529,7 @@ class Store:
                     data["usage"] = used
             effect = await self._event(db, run_id, "step.finished", data, step_id)
             if isinstance(output, ToolResult) and output.name == "read_document":
-                await self._audit_document_result(db, step, effect, output.result)
-
-    @staticmethod
-    async def _audit_document_result(db, step, effect, result):
-        warnings = result.get("warnings", [])
-        reason = next(
-            (
-                warning
-                for warning in warnings
-                if warning
-                in {
-                    "file_not_available_to_this_run",
-                    "unsupported_document_type",
-                }
-            ),
-            None,
-        )
-        if reason is None or not result.get("file_id"):
-            return
-        event = dict(
-            action="document_unreadable",
-            resource_type="file",
-            resource_id=file_audit_id(result["file_id"]),
-            result="returned",
-            reason=reason,
-            run_id=effect["run_id"],
-            step_id=effect["step_id"],
-            attempt=step["attempt"],
-            event_seq=effect["seq"],
-        )
-        try:
-            async with db.begin_nested():
-                audit = authorization_audit.c
-                decision = await db.scalar(
-                    sa.select(audit.id).where(
-                        audit.run_id == event["run_id"],
-                        audit.step_id == event["step_id"],
-                        audit.attempt == event["attempt"],
-                        audit.action == "document_read",
-                        audit.resource_id == event["resource_id"],
-                        audit.result == "denied",
-                    )
-                )
-                await write_event(db, step, **event, decision_id=decision)
-        except WRITE_ERRORS as exc:
-            # 拒绝结果照常保存。审计故障只在内部记录。
-            log_access_write_error(event, exc)
+                await audit_document_result(db, step, effect, output.result)
 
     async def finish_step(
         self, lease: RunLease, step_id, usage=None, observation=None, output=None, *, loop=None
@@ -1762,6 +1548,12 @@ class Store:
             )
 
     async def succeed_run(self, run, final_step_id, content, usage=None, step_usage=None):
+        lease = RunLease.from_run(run)
+        async with self.engine.connect() as db:
+            await self.require_lease(db, lease)
+            expected, _, _ = await report_repository.manifest(db, run["id"])
+        if expected:
+            await self.workspace.reports.preflight(expected)
         async with self.transaction() as db:
             # 和聊天提交、计划触发共用会话锁，只快照触发前已提交的消息。
             auth = AuthContext(run["user_id"], run["tenant_id"], (run["tenant_id"],))
@@ -1782,6 +1574,15 @@ class Store:
                 )
             )
             await self._finish_step(db, run["id"], final_step_id, "succeeded", usage=step_usage)
+            selected, publish, leftovers = await report_repository.manifest(
+                db, run["id"], lock=True
+            )
+            if expected != selected:
+                raise interrupted()
+            await attachments_db.delete_reports(db, leftovers)
+            for row in publish:
+                await self.workspace.reports.publish_locked(db, row)
+            await self.require_lease(db, lease)
             await db.execute(
                 runs.update()
                 .where(runs.c.id == run["id"])
@@ -1794,24 +1595,7 @@ class Store:
                     finalized_history_seq=await history_tip(db, run["conversation_id"]),
                 )
             )
-            staged = (
-                await db.execute(
-                    sa.select(files)
-                    .where(files.c.run_id == run["id"], files.c.state == "staged")
-                    .order_by(files.c.created_at, files.c.id)
-                    .with_for_update()
-                )
-            ).mappings()
-            for row in staged:
-                try:
-                    await self.workspace.publish_report(row)
-                except OSError as exc:
-                    if row["artifact_sha256"] is None:
-                        raise
-                    raise interrupted() from exc
-                await db.execute(
-                    files.update().where(files.c.id == row["id"]).values(state="ready")
-                )
+            for row in sorted(publish, key=lambda r: (r["created_at"], r["id"])):
                 await self._event(
                     db,
                     run["id"],
@@ -1877,7 +1661,7 @@ class Store:
             *active,
             steps.c.kind == "model",
             steps.c.output.is_not(None),
-        ) & sa.exists().where(files.c.run_id == run_id, files.c.state == "staged")
+        ) & attachments_db.has_staged_report(run_id)
         return await db.scalar(sa.select(tool_unknown | publishing))
 
     async def _fail_locked(self, db, row, error: RunError | None, prefix=None):
@@ -1921,11 +1705,7 @@ class Store:
                     {"recovery_seq": recovery, "outcome": state},
                     active_steps[-1] if active_steps else None,
                 )
-        await db.execute(
-            files.update()
-            .where(files.c.run_id == run_id, files.c.state == "staged")
-            .values(state="cleanup")
-        )
+        await attachments_db.discard_run_reports(db, run_id)
         await db.execute(
             runs.update()
             .where(runs.c.id == run_id)

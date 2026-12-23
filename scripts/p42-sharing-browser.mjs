@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile } from "node:fs/promises";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { loginBrowser, withBrowser } from "./browser-fixture.mjs";
 
 const [base, temporary, team, pdf] = process.argv.slice(2);
@@ -17,6 +20,18 @@ await withBrowser(temporary, "p42-sharing", async (browser) => {
   async function signOut() {
     await click("#auth-logout");
     await wait("signed out", `!${q("#auth-shell")}.hidden`);
+  }
+
+  const downloads = await mkdtemp(path.join(temporary, "file-downloads-"));
+  await send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: path.resolve(downloads) });
+  async function downloaded(name) {
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline) {
+      try { return await readFile(path.join(downloads, name)); }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+      await delay(60);
+    }
+    throw new Error(`Download did not finish: ${name}`);
   }
 
   await send("Page.enable");
@@ -46,6 +61,8 @@ await withBrowser(temporary, "p42-sharing", async (browser) => {
   await work();
   await wait("shared PDF visible to B", `(${file})?.innerText.includes("共享给我")`);
   assert.equal(await evaluate(`Boolean(${action("共享")})`), false);
+  await evaluate(`${action("下载")}.click()`);
+  assert.deepEqual(await downloaded("shared-evidence.pdf"), await readFile(pdf));
   await evaluate(`${action("添加到消息")}.click()`);
   await wait("selected shared PDF in composer", `${q("#composer-attachments")}.innerText.includes("shared-evidence.pdf")`);
   await fill("#composer-input", "P42 browser");
@@ -68,8 +85,16 @@ await withBrowser(temporary, "p42-sharing", async (browser) => {
 
   await enter("browser-share-b");
   await work();
-  await wait("B report still visible", `${q("#workspace-files")}.innerText.includes("TeamEvidence.md")`);
-  assert.equal(await evaluate(`Boolean(${file})`), false);
   assert.equal(await evaluate(`p0.api.getFileContent(${JSON.stringify(report)}).then(blob => blob.text())`), "# Shared PDF evidence");
+  await wait("B can download the report after revocation", `(() => {
+    const row = [...document.querySelectorAll("#workspace-files article")]
+      .find(card => card.querySelector(".resource-name")?.textContent === "TeamEvidence.md");
+    const download = row && [...row.querySelectorAll("button")].find(b => b.textContent === "下载");
+    if (!download || !download.getClientRects().length || download.disabled) return false;
+    if (${file}) throw new Error("Revoked PDF still visible");
+    download.click();
+    return true;
+  })()`);
+  assert.equal((await downloaded("TeamEvidence.md")).toString(), "# Shared PDF evidence");
   process.stdout.write(JSON.stringify({ chat, report }));
 });

@@ -144,7 +144,7 @@ async def test_staged_report_is_readable_only_in_its_run_and_survives_takeover(t
         file_id = upstream.reports["draft"]
         row = await h.row(files, file_id)
         assert row["state"] == "staged"
-        stored = h.store.workspace.path(row, staged=True).read_bytes()
+        stored = await h.read_object(await h.object_key(file_id))
         read_step = next(
             s for s in await h.store.list_steps(run_id) if s["tool_name"] == "read_document"
         )
@@ -210,13 +210,13 @@ async def test_damaged_staged_reports_return_diagnostics_and_are_cleaned(tmp_pat
             await asyncio.wait_for(upstream.started[marker].wait(), 12)
             file_id = upstream.reports[marker]
             row = await h.row(files, file_id)
-            path = h.store.workspace.path(row, staged=True)
-            if marker == "missing":
-                path.unlink()
-            elif marker == "partial":
-                path.write_bytes(b"partial")
-            else:
-                path.write_bytes(b"x" * row["size_bytes"])
+            key = await h.object_key(file_id)
+            damaged = (
+                None
+                if marker == "missing"
+                else (b"partial" if marker == "partial" else b"x" * row["size_bytes"])
+            )
+            await h.damage_object(key, damaged)
             upstream.release[marker].set()
             assert (await wait_run(h.client, run_id))["state"] == "failed"
             result = tool_outputs(upstream.requests[marker][-1])["read"]
@@ -229,8 +229,8 @@ async def test_damaged_staged_reports_return_diagnostics_and_are_cleaned(tmp_pat
                 e["type"] == "artifact.created" for e in await run_events(h.client, run_id)
             )
 
-            async def cleaned(file_id=file_id, path=path):
-                return await h.row(files, file_id) is None and not path.exists()
+            async def cleaned(file_id=file_id, key=key):
+                return await h.row(files, file_id) is None and await h.read_object(key) is None
 
             await until(cleaned, "Failed report was not cleaned")
 

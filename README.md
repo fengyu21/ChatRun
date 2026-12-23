@@ -18,7 +18,8 @@ flowchart LR
     PG -->|领取或接管| W[Worker]
     W -->|Step、检查点、正式回复| PG
     W <-->|流式请求与工具调用| M[模型服务]
-    W <-->|读取与生成| F[本地文件目录]
+    W <-->|读取附件、写报告| F[(私有 S3 兼容桶)]
+    W -->|临时 PDF 副本| L[本机缓存]
     API <-->|上传与下载| F
     W -->|临时正文| R[(Redis Streams)]
     R --> API
@@ -35,7 +36,8 @@ flowchart LR
 ## 本地运行
 
 以下步骤适用于全新数据库。在仓库根目录执行，准备 Python 3.12+、Docker Compose v2 和一个支持流式 Chat Completions 及工具调用的模型端点。
-Docker 运行 PostgreSQL 和 Redis，API 与 Worker 在宿主机上分别启动。
+Docker 运行 PostgreSQL、Redis 和 RustFS。API 与 Worker 在宿主机上运行，各自使用本地临时目录。
+旧版磁盘文件和业务数据没有自动迁移流程。请为这次启动准备独立的库、桶和目录，保留旧环境。
 
 ### 1. 安装依赖并填写配置
 
@@ -44,7 +46,7 @@ Windows PowerShell
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.lock.txt
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+if (-not (Test-Path .env.r1)) { Copy-Item .env.example .env.r1 }
 ```
 
 Linux / macOS
@@ -52,15 +54,18 @@ Linux / macOS
 ```sh
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements.lock.txt
-test -f .env || cp .env.example .env
+test -f .env.r1 || cp .env.example .env.r1
 ```
 
-编辑根目录的 `.env`，替换模板中的占位符。进程环境变量优先。
+编辑根目录的 `.env.r1`，替换模板中的占位符。使用干净的终端，避免已有环境变量覆盖 Compose 配置。
 
 | 变量 | 填写方式 |
 | --- | --- |
 | `POSTGRES_PASSWORD` | 为本地 PostgreSQL 设置密码 |
 | `DATABASE_URL` | 与 Compose 的用户、密码、端口和库名一致，密码中的特殊字符需做 URL 编码 |
+| `R11_ACCESS`、`R11_SECRET` | 仅供本地 RustFS 使用的访问密钥 ID 和秘密访问密钥，请自行生成 |
+| `P1_S3_ACCESS_KEY`、`P1_S3_SECRET_KEY` | 本地演示与上面一对值对应。正式环境请单独分配最小权限账号 |
+| `P1_S3_ENDPOINT`、`P1_S3_BUCKET`、`P1_S3_PREFIX` | 本地演示保留模板值。桶须私有且未启用版本控制，前缀由这套数据库独占 |
 | `OPENAI_BASE_URL` | 模型服务的 API 根地址，按服务商要求包含 `/v1` |
 | `OPENAI_MODEL` | 支持流式输出和工具调用的模型 ID |
 | `OPENAI_API_KEY` | 模型密钥。免鉴权的本地端点也需给 SDK 一个非空占位值 |
@@ -68,49 +73,43 @@ test -f .env || cp .env.example .env
 
 不要把真实凭证写入 `.env.example`。使用外部模型会将请求中的消息和选取的文档内容发送到该服务。
 
-### 2. 启动依赖并初始化数据库
+### 2. 首次启动依赖、建桶和建表
 
 ```sh
-docker compose up -d --wait db redis
+docker compose --env-file .env.r1 -p chatrun-r1 --profile s3 up -d --wait db redis s3
 ```
 
-两个服务默认仅绑定本机。PostgreSQL 使用命名卷，修改 `.env` 中的密码不会重置已有卷里的账号。
+服务端口仅绑定本机。PostgreSQL 和 RustFS 使用命名卷。若已存在同名 Compose 项目，请先确认它属于这个环境。
+首次建桶和迁移只对新环境执行。先确认 `DATABASE_URL` 指向新库。
 
 Windows PowerShell
 
 ```powershell
-.\.venv\Scripts\alembic.exe upgrade head
+.\.venv\Scripts\python.exe scripts/start_demo.py --create-bucket
+$env:PYTHON_DOTENV_DISABLED = "1"
+.\.venv\Scripts\python.exe -m dotenv -f .env.r1 run -- .\.venv\Scripts\python.exe -m alembic upgrade head
 ```
 
 Linux / macOS
 
 ```sh
-.venv/bin/alembic upgrade head
+.venv/bin/python scripts/start_demo.py --create-bucket
+PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m dotenv -f .env.r1 run -- .venv/bin/python -m alembic upgrade head
 ```
 
-升级已有实例前先备份数据库和文件目录，停止旧服务。
-旧消息格式的数据库可能需要单独迁移。请勿直接在已有业务库上试跑。
+### 3. 启动 API 和 Worker
 
-### 3. 分别启动 API 和 Worker
+Windows 先启动 Docker Desktop，再双击 [Start-ChatRun.cmd](Start-ChatRun.cmd)。启动器可以重新启动已创建的依赖容器，检查数据库版本后启动 API 和 Worker。它不会自动迁移数据库。
+保持窗口开启，按 Ctrl+C 停止 API 与 Worker。默认端口被占用时可在 PowerShell 运行 `.\Start-ChatRun.cmd --port 8010`。
 
-Windows PowerShell，两个终端各运行一条命令。
-
-```powershell
-.\scripts\run.ps1
-```
-
-```powershell
-.\scripts\run-worker.ps1
-```
-
-Linux / macOS，同样使用两个终端。
+Linux / macOS 在仓库根目录打开两个终端，分别执行以下命令。
 
 ```sh
-.venv/bin/python -m uvicorn app.main:local_app --app-dir backend --host 127.0.0.1 --port 8000 --no-proxy-headers
+PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m dotenv -f .env.r1 run -- .venv/bin/python -m uvicorn app.main:local_app --app-dir backend --host 127.0.0.1 --port 8000 --no-proxy-headers
 ```
 
 ```sh
-PYTHONPATH=backend .venv/bin/python -m app.worker
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=backend .venv/bin/python -m dotenv -f .env.r1 run -- .venv/bin/python -m app.worker
 ```
 
 打开 [本地页面](http://127.0.0.1:8000/)，注册后登录。
@@ -125,12 +124,16 @@ PYTHONPATH=backend .venv/bin/python -m app.worker
 | 现象 | 先查哪里 |
 | --- | --- |
 | 页面能打开，任务一直排队 | Worker 是否启动成功，API 和 Worker 是否连接同一个库 |
-| 无法连接数据库 | `docker compose ps`、端口、密码和迁移版本 |
+| 无法连接数据库 | `docker compose --env-file .env.r1 -p chatrun-r1 --profile s3 ps`、端口、密码和迁移版本 |
+| 能聊天但文件上传或下载失败 | 就绪检查中的 `s3`、桶名、读写权限及对象存储日志 |
 | 回复在结束时一次出现 | [就绪检查](http://127.0.0.1:8000/api/readyz) 中的 Redis 状态 |
 | 写请求返回 403 | 浏览器地址的协议、主机、端口是否匹配 `P41_PUBLIC_ORIGINS` |
 
 [存活检查](http://127.0.0.1:8000/api/healthz) 只检查 API 进程。
-就绪检查在数据库不可用时返回 503。Redis 故障允许降级，不能据此判断 Worker 或模型端点是否健康。
+就绪检查并发执行 PostgreSQL `SELECT 1`、Redis `PING` 和 S3 `HeadBucket`。数据库不可用返回 503，数据库正常但 Redis 或 S3 故障返回 200 和 `degraded`。
+`s3=disabled` 表示未配置存储，`s3=unavailable` 表示配置不全或探测失败。两种情况下仍可登录和进行文字聊天。
+API 就绪检查和 Worker 写新报告前都会调用 `HeadBucket`，两者均需桶访问权限（AWS S3 的 `s3:ListBucket`）。探针不会写文件，也无法验证对象写权限、Worker 或模型端点。
+部署时可先每 10 秒请求一次就绪检查，超时设为 5 秒，连续失败 3 次再摘流。存活检查单独配置，避免数据库故障引发 API 集体重启。
 
 ## 常用配置
 
@@ -143,10 +146,13 @@ PYTHONPATH=backend .venv/bin/python -m app.worker
 | `P03_RUN_EXECUTION_SECONDS` | 900 | Run 执行时间预算 |
 | `P1_MODEL_CONTEXT_TOKENS` | 200000 | 模型总窗口，按实际端点能力下调 |
 | `P0_MODEL_MAX_TOKENS` | 8192 | 单次模型请求预留的输出上限 |
-| `P1_FILE_ROOT` | `data/files` | API 与 Worker 共用的文件目录 |
+| `P1_FILE_ROOT` | `data/files` | 本机临时目录，演示模板另设为 `data/r1` |
+| `P1_PDF_CACHE_BYTES` | 33554432 | 单个 Run 当前执行代可缓存的 PDF 字节数 |
+| `P1_PDF_CACHE_RETENTION` | 3600 | 回收遗留临时目录前的最小年龄，单位秒 |
+| `P1_S3_PROBE_TIMEOUT` | 1 | 对象存储就绪检查的超时秒数 |
 
 服务窗口和模型独立输入限制也会影响有效预算。默认预留输出和 512 tokens 余量后，输入上限为 191,296。
-如果只需在结束时读取结果，可在 `.env` 中设置 `P04_REDIS_URL=`。
+如果只需在结束时读取结果，可在服务配置中设置 `P04_REDIS_URL=`。
 
 ## 测试
 
@@ -168,11 +174,11 @@ node scripts/test-frontend.mjs
 
 ## 当前限制
 
-- 推荐在单台机器上运行一个 API 和多个 Worker，共用同一物理目录。另一 API 启动时可能误回收活跃上传，并发写报告也可能超出工作区配额。
+- API 和 Worker 通过 PostgreSQL 和对象存储交接文件，无需挂载共享目录。本地验证不能覆盖跨主机网络分区或生产容量。
+- 文件删除后，额度要等存储清理完成才释放。备份恢复前请阅读[删除和对账](ARCHITECTURE.md#删除和对账)。
 - 未适配分词器的模型使用保守的字节估算，中文材料可能提前触发摘要。默认窗口配置不代表供应商实际支持的窗口。
 - 模型已开始对外输出但完整结果尚未落库时，接管可能以中断结束。外部调用不能保证恰好一次。
 - 本地示例面向回环地址。对外部署需配置 HTTPS、精确的允许来源和 `P41_COOKIE_SECURE=1`。登录与注册限流按进程计数。
-- 后续优先处理共享文件存储、上传回收和配额并发，再评估上下文估算与检查点存储成本。
 
 ## 许可
 

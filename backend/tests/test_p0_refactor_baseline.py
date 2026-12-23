@@ -27,8 +27,7 @@ async def test_e3_late_input_sees_the_preceding_committed_answer(tmp_path):
     assert wire == ["M1", "A1", "M2"]
 
 
-async def test_e6_current_report_reservations_both_pass_the_same_quota_check(tmp_path, monkeypatch):
+async def test_e6_only_one_report_can_reserve(tmp_path, monkeypatch):
     checks, sizes, outcomes = await concurrent_report_reservations(tmp_path, monkeypatch)
-    assert checks == [60, 60]
-    assert sizes == [60, 60] and sum(sizes) == 120
-    assert outcomes == ["staged", "staged"]
+    assert checks == sizes == [60]
+    assert sorted(outcomes) == ["file_quota_exceeded", "staged"]

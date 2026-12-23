@@ -1,16 +1,16 @@
 import asyncio
 from datetime import timedelta
-from threading import Event
 
 import pytest
 import sqlalchemy as sa
-from app.agent.tools import ToolExecutionContext
+from app.db.execution import interrupted as interruption
 from app.db.run_lease import LeaseLost, RunLease
-from app.db.schema import conversations, files, runs
+from app.db.schema import conversations, file_objects, files, runs, steps
 from app.schedules import ScheduleRequest, ScheduleStore
 from app.workspace.storage import Workspace
-from conftest import auth, database_settings, open_store
+from conftest import MemoryObjects, auth, database_settings, open_store
 from conftest import queue_chat as queued
+from report_fixture import finish_report, selected_key, start_report
 from test_p1_schedules import FRIDAY, Clock
 
 
@@ -174,53 +174,40 @@ async def test_reap_skips_locked_run_and_conversation_before_recovering_next(tmp
         await reaper.close()
 
 
-async def test_cancelled_report_write_holds_file_lock_until_io_stops(tmp_path, monkeypatch):
+async def test_cancelled_report_write_holds_no_locks(tmp_path, monkeypatch):
     store = await open_store(tmp_path)
-    workspace = store.workspace = Workspace(store, await database_settings(tmp_path))
-    loop = asyncio.get_running_loop()
-    entered, release = asyncio.Event(), Event()
-    open_stage = workspace.open_stage
+    objects = MemoryObjects()
+    workspace = store.workspace = Workspace(store, await database_settings(tmp_path), objects)
+    entered = asyncio.Event()
 
-    def gated_write(row):
-        loop.call_soon_threadsafe(entered.set)
-        if not release.wait(6):
-            raise TimeoutError("Fixture did not allow its staged write to finish")
-        return open_stage(row)
+    async def gated_put(*args):
+        entered.set()
+        await asyncio.Event().wait()
 
-    monkeypatch.setattr(workspace, "open_stage", gated_write)
+    monkeypatch.setattr(objects, "put", gated_put)
     try:
         conversation_id = (await store.create_conversation(auth()))["id"]
-        run_id = await queued(store, conversation_id, "report")
+        await queued(store, conversation_id, "report")
         run = await store.claim_run("writer", 30)
-        lease = RunLease.from_run(run)
-        step_id = await store.start_step(run, "tool", 1, tool_name="create_report")
-        context = ToolExecutionContext(run_id, step_id, "report", "tenant-a", "user-a", lease=lease)
-        writing = asyncio.create_task(workspace.stage_report(context, "fixture.md", b"fixture"))
+        ctx = await start_report(store, run, "fixture", "fixture")
+        writing = asyncio.create_task(workspace.reports.stage_report(ctx, "fixture.md", b"fixture"))
         try:
             await asyncio.wait_for(entered.wait(), 5)
-            writing.cancel()
             async with store.transaction() as db:
-                file_id = await db.scalar(sa.select(files.c.id).where(files.c.run_id == run_id))
-                assert file_id is not None
-                assert (
-                    await db.scalar(
-                        sa.select(files.c.id)
-                        .where(files.c.id == file_id)
-                        .with_for_update(skip_locked=True)
+                for table in (runs, steps, files, file_objects):
+                    assert list(
+                        await db.scalars(sa.select(table.c.id).with_for_update(nowait=True))
                     )
-                    is None
-                )
-            assert not writing.done()
+                assert await db.scalar(sa.select(file_objects.c.state)) == "writing"
         finally:
-            release.set()
+            writing.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await writing
-
-        async with store.transaction() as db:
-            row = (await db.execute(sa.select(files).where(files.c.id == file_id))).mappings().one()
-            assert workspace.path(row, staged=True).read_bytes() == b"fixture"
-        await workspace.discard_file(file_id, "staged")
-        assert not workspace.path(row, staged=True).exists()
+        await store.fail_run(ctx.lease, interruption().error)
+        await workspace.cleanup.collect_deleted()
+        async with store.engine.connect() as db:
+            assert not await db.scalar(sa.select(files.c.id))
+            assert not await db.scalar(sa.select(file_objects.c.id))
     finally:
         await store.close()
 
@@ -230,26 +217,15 @@ async def test_recovery_keeps_final_report_and_never_publishes_an_expired_draft(
     tmp_path, interrupted
 ):
     store = await open_store(tmp_path)
-    store.workspace = Workspace(store, await database_settings(tmp_path))
+    store.workspace = Workspace(store, await database_settings(tmp_path), MemoryObjects())
     try:
         owner = auth()
         conversation_id = (await store.create_conversation(owner))["id"]
         completed = await queued(store, conversation_id, "completed")
         completed_run = await store.claim_run("worker", 30, run_id=completed)
-        report_step = await store.start_step(completed_run, "tool", 1, tool_name="create_report")
-        ready = await store.workspace.stage_report(
-            ToolExecutionContext(
-                completed,
-                report_step,
-                "report",
-                "tenant-a",
-                "user-a",
-                lease=RunLease.from_run(completed_run),
-            ),
-            "retained.md",
-            b"Retained report",
-        )
-        await store.finish_step(RunLease.from_run(completed_run), report_step)
+        ctx = await start_report(store, completed_run, "retained", "Retained report")
+        ready = await store.workspace.reports.stage_report(ctx, "retained.md", b"Retained report")
+        await finish_report(store, ctx, ready)
         final = await store.start_step(completed_run, "model", 2)
         await store.succeed_run(completed_run, final, "Retained reply")
         original, _ = await store.read_events(owner, completed, 0)
@@ -260,14 +236,11 @@ async def test_recovery_keeps_final_report_and_never_publishes_an_expired_draft(
         waiting = await queued(store, other, "independent")
         if interrupted:
             expired = await store.claim_run("expiring", 30, run_id=pending)
-            step = await store.start_step(expired, "tool", 1, tool_name="create_report")
-            draft = await store.workspace.stage_report(
-                ToolExecutionContext(
-                    pending, step, "draft", "tenant-a", "user-a", lease=RunLease.from_run(expired)
-                ),
-                "unpublished.md",
-                b"Still a draft",
+            ctx = await start_report(store, expired, "unpublished", "Still a draft")
+            draft = await store.workspace.reports.stage_report(
+                ctx, "unpublished.md", b"Still a draft"
             )
+            draft_key = await selected_key(store, draft["id"])
             async with store.transaction() as db:
                 await db.execute(
                     runs.update()
@@ -288,10 +261,10 @@ async def test_recovery_keeps_final_report_and_never_publishes_an_expired_draft(
             async with store.engine.connect() as db:
                 assert (
                     await db.scalar(sa.select(files.c.state).where(files.c.id == draft["id"]))
-                    == "cleanup"
+                    == "deleted"
                 )
-            await store.workspace.collect("cleanup")
-            assert not store.workspace.path(draft, staged=True).exists()
+            await store.workspace.cleanup.collect_deleted()
+            assert draft_key not in store.workspace.objects.data
         else:
             assert (await store.get_run(owner, pending))["state"] == "queued"
         assert (await store.get_run(owner, waiting))["state"] == "queued"
@@ -302,6 +275,9 @@ async def test_recovery_keeps_final_report_and_never_publishes_an_expired_draft(
             if row["role"] == "assistant"
         ]
         assert saved_reply["content"] == "Retained reply"
-        assert store.workspace.path(ready).read_bytes() == b"Retained report"
+        assert (
+            store.workspace.objects.data[await selected_key(store, ready["id"])]
+            == b"Retained report"
+        )
     finally:
         await store.close()

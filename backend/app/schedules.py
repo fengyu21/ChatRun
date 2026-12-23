@@ -8,7 +8,9 @@ from pydantic import AfterValidator, Field, model_validator
 
 from app.auth import AuthContext, AuthenticationError
 from app.contracts import FileId, StrictModel
+from app.db import file_repository as attachments_db
 from app.db.authorization_audit import write_event
+from app.db.file_access import PDF_TYPE
 from app.db.schema import deleted_schedule_keys, runs, schedules, task_files, tasks
 from app.db.store import (
     AttachmentUnavailable,
@@ -18,7 +20,6 @@ from app.db.store import (
     iso_utc,
     new_id,
 )
-from app.workspace.storage import PDF_TYPE
 
 
 def nonblank(value):
@@ -142,7 +143,7 @@ class ScheduleStore:
                 if existing["request_fingerprint"] != fingerprint:
                     raise IdempotencyConflict()
                 return await self._details(db, existing), False
-            await self.store.resolve_files(db, auth, request["attachment_ids"])
+            await attachments_db.resolve_files(db, auth, request["attachment_ids"])
             now = self.clock()
             owner = dict(
                 tenant_id=auth.tenant_id, user_id=auth.user_id, conversation_id=body.conversation_id
@@ -153,7 +154,7 @@ class ScheduleStore:
                     **owner, id=task_id, instruction=body.instruction, created_at=iso_utc(now)
                 )
             )
-            await self.store.snapshot_files(
+            await attachments_db.snapshot_files(
                 db, owner, task_files, task_id, request["attachment_ids"]
             )
             row = await self.insert_schedule(db, owner, task_id, request, key, fingerprint, now)
@@ -359,7 +360,7 @@ class ScheduleStore:
             )
             try:
                 explicit = await self.attachment_ids(db, task)
-                attachments = await self.store.resolve_files(db, auth, explicit)
+                attachments = await attachments_db.resolve_files(db, auth, explicit)
             except AttachmentUnavailable as exc:
                 await self._disable(db, row, "resource_unavailable", exc.file_ids)
                 return None

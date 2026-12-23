@@ -6,7 +6,7 @@ from app.agent.model import OpenAIChatModel
 from app.agent.model_wire import character_wire_estimate, input_size, input_usage
 from app.config import Settings
 from app.contracts import ContextMessage, ModelRequest, ModelResponse, ToolCall, ToolResult
-from app.workspace.storage import Workspace
+from app.workspace.reports import Reports
 from conftest import (
     StubModel,
     chat_chunk,
@@ -84,7 +84,7 @@ async def test_step_compares_the_sent_request_with_its_provider_usage(tmp_path, 
 @pytest.mark.parametrize("oversized", [False, True])
 async def test_tool_batch_checks_room_for_report_before_staging(tmp_path, monkeypatch, oversized):
     staged = []
-    stage_report = Workspace.stage_report
+    stage_report = Reports.stage_report
 
     async def track_stage(workspace, context, name, content):
         staged.append(context.tool_call_id)
@@ -109,7 +109,7 @@ async def test_tool_batch_checks_room_for_report_before_staging(tmp_path, monkey
                 ]
             )
 
-    monkeypatch.setattr(Workspace, "stage_report", track_stage)
+    monkeypatch.setattr(Reports, "stage_report", track_stage)
     async with running_app(tmp_path, model=ReportModel(), model_context_tokens=16_000) as (
         api,
         client,

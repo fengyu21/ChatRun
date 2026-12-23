@@ -3,6 +3,7 @@
 import asyncio
 from collections import defaultdict
 from time import perf_counter
+from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
@@ -10,7 +11,8 @@ from app.config import Settings
 from app.contracts import ModelResponse
 from app.db.run_lease import RunLease
 from app.db.schema import runs
-from app.worker import running_worker
+from app.run_publisher import PublishLease
+from app.worker import Worker, running_worker
 from conftest import (
     StubModel,
     auth,
@@ -143,3 +145,56 @@ async def test_parallel_run_batch(tmp_path, slots):
                 f"BENCH slots={slots} runs={len(ids)} peak={model.peak} "
                 f"elapsed={elapsed:.3f} throughput={len(ids) / elapsed:.2f}"
             )
+
+
+@pytest.mark.parametrize("watcher", ["heartbeat", "cancellation"])
+async def test_rollback_error_cannot_restart_a_cancelled_watcher(watcher):
+    entered = asyncio.Event()
+
+    class Store:
+        async def interrupted_query(self, *args):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                raise sa.exc.PendingRollbackError("rollback after cancellation") from None
+
+        renew_lease = cancellation_requested = interrupted_query
+
+    worker = Worker(Store(), None, Settings(lease_heartbeat_interval=0.01))
+    lease = RunLease("run", worker.id, 1)
+    worker.cancel_checks[lease] = asyncio.Event()
+    worker.cancel_checks[lease].set()
+    allowed = asyncio.Event()
+    if watcher == "heartbeat":
+        operation = worker._heartbeat(lease, allowed, PublishLease(perf_counter(), 30, allowed))
+    else:
+        operation = worker._watch_cancellation(lease)
+    task = asyncio.create_task(operation)
+    await asyncio.wait_for(entered.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+
+
+async def test_shutdown_stops_cleanup_when_rollback_masks_cancellation():
+    entered = asyncio.Event()
+
+    class Cleanup:
+        async def collect_deleted(self):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                raise sa.exc.PendingRollbackError("cancelled during cleanup") from None
+
+        async def collect_uploads(self):
+            pytest.fail("shutdown must not start another cleanup query")
+
+    store = SimpleNamespace(workspace=SimpleNamespace(cleanup=Cleanup()))
+    worker = Worker(store, None, Settings(repair_interval=60))
+    task = asyncio.create_task(worker._cleanup())
+    await asyncio.wait_for(entered.wait(), 2)
+    worker.stopping.set()
+    task.cancel()
+    await asyncio.wait_for(task, 1)

@@ -40,9 +40,28 @@ from app.schedules import SchedulePatch, ScheduleRequest, utc_now
 from app.service import RunService
 from app.task_api import register_task_routes
 from app.teams import register_team_routes
+from app.workspace.io import FileError
 from app.workspace.sharing import register_file_sharing_routes
-from app.workspace.storage import FileError, Workspace
+from app.workspace.storage import open_workspace
 from app.workspace.upload import upload_pdf
+
+
+class WorkspaceDownload(Response):
+    """Keep the verified private copy alive until range delivery finishes or is cancelled."""
+
+    def __init__(self, workspace, row, options):
+        super().__init__()
+        self.workspace, self.row, self.options = workspace, row, options
+
+    async def __call__(self, scope, receive, send):
+        async with self.workspace.pdf.local_copy(self.row) as path:
+            response = FileResponse(path, **self.options)
+            response.headers["etag"] = (
+                '"' + (self.row["sha256"] or self.row["artifact_sha256"]) + '"'
+            )
+            extensions = dict(scope.get("extensions", {}))
+            extensions.pop("http.response.pathsend", None)
+            await response(scope | {"extensions": extensions}, receive, send)
 
 
 class ConversationRequest(StrictModel):
@@ -70,6 +89,7 @@ def create_app(
     tools: ToolRegistry | None = None,
     clock=utc_now,
     embedded_worker=False,
+    objects=None,
 ) -> FastAPI:
     settings = settings if settings is not None else Settings.from_env()
 
@@ -84,11 +104,12 @@ def create_app(
         accounts = Accounts(store, settings)
         try:
             await store.check_schema()
-            store.workspace = Workspace(store, settings)
-            await store.workspace.collect("uploading")
             application.state.store, application.state.service = store, service
             application.state.accounts = accounts
             async with AsyncExitStack() as stack:
+                store.workspace = await stack.enter_async_context(
+                    open_workspace(store, settings, objects)
+                )
                 access = await stack.enter_async_context(conversation_access(store, settings))
                 application.state.conversation_access = access
                 application.state.degraded_polls = DegradedPolls()
@@ -214,15 +235,13 @@ def create_app(
 
     @api.get("/files/{file_id}/content")
     async def download(request: Request, file_id: str, auth: Auth):
-        row, path = await api.state.store.workspace.download(
-            auth, file_id, request_audit_id(request)
-        )
-        return FileResponse(
-            path,
+        row = await api.state.store.workspace.download(auth, file_id, request_audit_id(request))
+        options = dict(
             media_type=row["media_type"],
             filename=row["name"],
             headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
         )
+        return WorkspaceDownload(api.state.store.workspace, row, options)
 
     @api.get("/healthz", include_in_schema=False)
     async def healthz():
@@ -249,14 +268,25 @@ def create_app(
             return "degraded"
         return "degraded"
 
+    async def s3_status():
+        objects = api.state.store.workspace.objects
+        if objects is None:
+            return "unavailable" if settings.s3_incomplete else "disabled"
+        try:
+            async with asyncio.timeout(settings.s3_probe_timeout):
+                await objects.probe()
+            return "ok"
+        except Exception:
+            return "unavailable"
+
     @api.get("/readyz", include_in_schema=False)
     async def readyz():
-        postgres, redis = await asyncio.gather(postgres_status(), redis_status())
-        status = "degraded" if redis == "degraded" else "ok"
+        postgres, redis, s3 = await asyncio.gather(postgres_status(), redis_status(), s3_status())
+        status = "degraded" if redis == "degraded" or s3 != "ok" else "ok"
         if postgres != "ok":
             status = "unavailable"
         return JSONResponse(
-            {"status": status, "postgres": postgres, "redis": redis},
+            {"status": status, "postgres": postgres, "redis": redis, "s3": s3},
             status_code=200 if postgres == "ok" else 503,
             headers={"Cache-Control": "no-store"},
         )
@@ -308,7 +338,7 @@ def create_app(
     async def delete_conversation(conversation_id: str, auth: Auth):
         store = api.state.store
         removed = await store.delete_conversation(auth, conversation_id)
-        await store.workspace.collect_deleted(removed)
+        await store.workspace.cleanup.collect_deleted(removed)
         return Response(status_code=204)
 
     @api.get("/conversations/{conversation_id}/messages")

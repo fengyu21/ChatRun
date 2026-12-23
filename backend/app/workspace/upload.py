@@ -1,5 +1,7 @@
 import asyncio
 import hashlib
+import logging
+from contextlib import AsyncExitStack
 
 import sqlalchemy as sa
 from fastapi import Request
@@ -7,14 +9,15 @@ from python_multipart.exceptions import MultipartParseError
 from python_multipart.multipart import MultipartParser, parse_options_header
 from starlette.requests import ClientDisconnect
 
+from app.db.file_access import PDF_TYPE
+from app.db.file_repository import file_summary
 from app.db.store import new_id
-from app.workspace.storage import (
+from app.workspace.io import (
     MAX_MULTIPART,
     MAX_UPLOAD,
-    PDF_TYPE,
     FileError,
     disk_call,
-    file_summary,
+    unavailable,
 )
 
 
@@ -94,13 +97,39 @@ async def upload_pdf(request: Request, workspace, auth, key, size, digest):
     if length and length.isdecimal() and int(length) > MAX_MULTIPART:
         raise FileError(413, "body_too_large", "Multipart request exceeds the size limit")
 
+    if workspace.objects is None:
+        raise unavailable()
+    receive_until = asyncio.get_running_loop().time() + workspace.settings.receive_timeout
+    try:
+        async with asyncio.timeout_at(receive_until) as total:
+            async with workspace.upload_slots:
+                return await receive(
+                    request, workspace, auth, key, size, digest, boundary, total, receive_until
+                )
+    except (ClientDisconnect, MultipartParseError) as exc:
+        raise FileError(
+            422, "invalid_upload", "Multipart request is incomplete or malformed"
+        ) from exc
+    except TimeoutError as exc:
+        raise FileError(408, "upload_timeout", "Upload time limit exceeded") from exc
+    except sa.exc.SQLAlchemyError as exc:
+        raise FileError(503, "file_database_unavailable", "Upload database unavailable") from exc
+    except OSError as exc:
+        raise FileError(
+            503, "file_storage_unavailable", "Workspace storage is unavailable"
+        ) from exc
+
+
+async def receive(request, workspace, auth, key, size, digest, boundary, total, receive_until):
     form = SinglePDF(boundary)
     row, output, created = None, None, False
-    attempt_id, published = None, False
+    published = False
+    attempt_id = new_id("attempt")
     count, body_size = 0, 0
     sha = hashlib.sha256()
+    stack = AsyncExitStack()
     try:
-        async with asyncio.timeout(60):
+        async with asyncio.timeout_at(receive_until):
             async for chunk in request.stream():
                 body_size += len(chunk)
                 if body_size > MAX_MULTIPART:
@@ -110,12 +139,15 @@ async def upload_pdf(request: Request, workspace, auth, key, size, digest):
                 for offset in range(0, len(chunk), 65536):
                     form.parser.write(chunk[offset : offset + 65536])
                     if form.name is not None and row is None:
-                        attempt_id = new_id("file")
-                        row, created = await workspace.reserve_upload(
+                        total.reschedule(
+                            asyncio.get_running_loop().time() + workspace.settings.upload_timeout
+                        )
+                        row, created = await workspace.uploads.reserve_upload(
                             auth, key, form.name, size, digest, attempt_id
                         )
                         if created:
-                            output = workspace.open_stage(row)
+                            path = await stack.enter_async_context(workspace.pdf.temporary_pdf())
+                            output = await stack.enter_async_context(workspace.pdf.open_copy(path))
                     for data in form.chunks:
                         count += len(data)
                         if count > MAX_UPLOAD:
@@ -140,27 +172,19 @@ async def upload_pdf(request: Request, workspace, auth, key, size, digest):
         if created:
             await disk_call(output.close)
             output = None
-            inspection = await workspace.parse(workspace.path(row, staged=True))
-            await workspace.publish_upload(auth, row)
+            inspection = await workspace.pdf.parse(path)
+            await workspace.uploads.store_upload(auth, row, path)
             published = True
             result["warnings"] = inspection["warnings"]
         return result, created
-    except (ClientDisconnect, MultipartParseError) as exc:
-        raise FileError(
-            422, "invalid_upload", "Multipart request is incomplete or malformed"
-        ) from exc
-    except TimeoutError as exc:
-        raise FileError(408, "upload_timeout", "Upload time limit exceeded") from exc
-    except sa.exc.SQLAlchemyError as exc:
-        raise FileError(503, "file_database_unavailable", "Upload database unavailable") from exc
-    except OSError as exc:
-        raise FileError(
-            503, "file_storage_unavailable", "Workspace storage is unavailable"
-        ) from exc
     finally:
         try:
-            if output is not None:
-                await disk_call(output.close)
+            await stack.aclose()
         finally:
-            if attempt_id is not None and not published and (created or row is None):
-                await workspace.discard_file(attempt_id, "uploading")
+            if not published and (created or row is None):
+                try:
+                    await workspace.cleanup.collect_uploads(attempt_id)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning(
+                        "Upload cleanup deferred: %s", type(exc).__name__
+                    )

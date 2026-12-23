@@ -1,4 +1,3 @@
-import re
 from typing import Literal
 
 from pydantic import Field, RootModel, field_validator
@@ -16,9 +15,11 @@ from app.contracts import FileId, StrictModel, ToolResult, failure
 from app.db.authorization_audit import AuditUnavailable
 from app.db.execution import interrupted
 from app.db.file_access import MARKDOWN_TYPE, PDF_TYPE
+from app.db.report_repository import report_filename as report_filename
 from app.db.store import ResourceNotFound
+from app.workspace.io import FileError
 from app.workspace.pdf_worker import PAGE_RESERVE_BYTES
-from app.workspace.storage import FileError, Workspace
+from app.workspace.storage import Workspace
 
 READ_RESULT_LIMIT = 32_000
 READ_WIRE_LIMIT = READ_RESULT_LIMIT - TOOL_MESSAGE_FRAMING
@@ -91,12 +92,6 @@ class ReportResult(StrictModel):
     state: Literal["staged"] = "staged"
 
 
-def report_filename(title):
-    title = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]', "_", title).strip(" .")
-    title = title.removesuffix(".md").strip(" .") or "report"
-    return f"{title[:100]}.md"
-
-
 def _fits_markdown(context, result):
     envelope = ToolResult(
         tool_call_id=context.tool_call_id, name="read_document", result=result.model_dump()
@@ -165,6 +160,10 @@ def register_document_tools(registry: ToolRegistry, workspace: Workspace):
         except (AuthenticationError, ResourceNotFound):
             return ReadResult(file_id=file_id, warnings=["file_not_available_to_this_run"])
         except FileError as exc:
+            if exc.status >= 500:
+                raise failure(
+                    "upstream_transient", exc.code, str(exc), "runtime", retryable=True
+                ) from exc
             return _markdown_warning(context, file_id, exc.code)
         if markdown is not None:
             return read_markdown(arguments, context, row, markdown)
@@ -189,11 +188,10 @@ def register_document_tools(registry: ToolRegistry, workspace: Workspace):
                 file_id=file_id, warnings=["context_budget_exhausted"], next_page=start
             )
         try:
-            result = await workspace.parse(
-                workspace.path(row), start, min(end, 2000), min(budget, 30_000)
-            )
+            async with workspace.pdf.tool_copy(row, context.require_lease()) as path:
+                result = await workspace.pdf.parse(path, start, min(end, 2000), min(budget, 30_000))
         except FileError as exc:
-            if exc.code == "pdf_timeout":
+            if exc.code in {"pdf_timeout", "file_storage_unavailable"}:
                 raise failure(
                     "upstream_transient", exc.code, str(exc), "runtime", retryable=True
                 ) from exc
@@ -202,16 +200,38 @@ def register_document_tools(registry: ToolRegistry, workspace: Workspace):
             raise failure("internal", exc.code, str(exc), "runtime") from exc
         except OSError as exc:
             raise failure(
-                "internal", "file_unavailable", "Document storage is unavailable", "runtime"
+                "upstream_transient",
+                "file_unavailable",
+                "Document storage is unavailable",
+                "runtime",
+                retryable=True,
             ) from exc
         return ReadResult(file_id=file_id, name=row["name"], **result)
 
     async def create_report(arguments, context):
         name = report_filename(arguments.title)
         try:
-            row = await workspace.stage_report(context, name, arguments.markdown.encode("utf-8"))
+            row = await workspace.reports.stage_report(
+                context, name, arguments.markdown.encode("utf-8")
+            )
         except FileError as exc:
-            raise failure("limit", exc.code, str(exc), "runtime") from exc
+            if exc.status >= 500 and exc.code == "report_storage_unavailable":
+                raise failure(
+                    "upstream_transient",
+                    exc.code,
+                    str(exc),
+                    "runtime",
+                    retryable=True,
+                    outcome_unknown=True,
+                    tool_result=True,
+                ) from exc
+            raise failure(
+                "limit",
+                exc.code,
+                str(exc),
+                "runtime",
+                tool_result=exc.code == "file_quota_exceeded",
+            ) from exc
         except (AuthenticationError, ResourceNotFound) as exc:
             raise failure(
                 "tool_error", "report_not_allowed", "Report staging is not allowed", "runtime"
@@ -229,10 +249,10 @@ def register_document_tools(registry: ToolRegistry, workspace: Workspace):
 
     async def verify_report(arguments, context):
         try:
-            row = await workspace.verify_report(
+            row = await workspace.reports.verify_report(
                 context, report_filename(arguments.title), arguments.markdown.encode("utf-8")
             )
-        except OSError as exc:
+        except (OSError, FileError) as exc:
             raise interrupted() from exc
         return ReportResult(file_id=row["id"], name=row["name"]) if row else None
 

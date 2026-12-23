@@ -303,7 +303,9 @@ async def test_cancellation_preserves_draft_and_unexecuted_input_and_retries_cle
     assert (await h.row(task_proposals, proposal["id"]))["status"] == "rejected"
     report_id = await wait_marker(h, "cleanup-failed")
     report = await h.row(files, report_id)
-    assert report["state"] == "cleanup"
+    assert report["state"] == "deleted" and report["run_id"] is None and report["step_id"] is None
+    key = await h.object_key(report_id, "cleanup")
+    assert await h.read_object(key)
     assert (await h.client.get(f"/files/{report_id}/content", headers=headers())).status_code == 404
     release_marker(h, "cleanup-release")
     start = monotonic()
@@ -313,5 +315,4 @@ async def test_cancellation_preserves_draft_and_unexecuted_input_and_retries_cle
 
     await until(cleaned, "Worker did not retry cancellation cleanup")
     print(f"cleanup after injected failure {monotonic() - start:.3f}s")
-    assert not h.store.workspace.path(report, staged=True).exists()
-    assert not h.store.workspace.path(report).exists()
+    assert await h.read_object(key) is None

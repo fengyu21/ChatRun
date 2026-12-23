@@ -6,8 +6,18 @@ import pytest
 import sqlalchemy as sa
 from app.agent.context import RunContext
 from app.contracts import ModelDelta, ModelResponse, failure
+from app.db import quota
 from app.db.execution import RunExecution
-from app.db.schema import files, message_files, messages, run_events, run_files, runs, steps
+from app.db.schema import (
+    file_objects,
+    files,
+    message_files,
+    messages,
+    run_events,
+    run_files,
+    runs,
+    steps,
+)
 from app.worker import running_worker
 from conftest import (
     ROOT,
@@ -49,6 +59,22 @@ async def transcript(client, cid):
     response = await client.get(f"/conversations/{cid}/messages", headers=headers())
     assert response.status_code == 200
     return response.json()["messages"]
+
+
+async def remove_uploaded_pdf(store, file_id: str) -> None:
+    """Simulate the loss of a previously submitted PDF before the next input freeze."""
+    async with store.engine.connect() as db:
+        key = await db.scalar(
+            sa.select(file_objects.c.storage_key).where(
+                file_objects.c.file_id == file_id, file_objects.c.state == "active"
+            )
+        )
+    assert key is not None
+    await store.workspace.objects.delete(key)
+    async with store.transaction() as db:
+        await db.execute(message_files.delete().where(message_files.c.file_id == file_id))
+        await db.execute(file_objects.delete().where(file_objects.c.file_id == file_id))
+        await quota.release_deleted(db, files, files.c.id == file_id)
 
 
 async def inspect_message(store, mid):
@@ -340,9 +366,7 @@ async def test_attachment_visible_to_composer_before_freeze_and_consumed_once(
                 assert not await db.scalar(sa.select(run_files.c.file_id))
             assert pending["consumed_step_id"] is None and not wire
             if deleted:
-                async with api.state.store.transaction() as db:
-                    await db.execute(message_files.delete().where(message_files.c.file_id == fid))
-                    await db.execute(files.delete().where(files.c.id == fid))
+                await remove_uploaded_pdf(api.state.store, fid)
         finally:
             release.set()
         assert (await wait_run(client, pending["run_id"]))["state"] == "succeeded"
@@ -542,11 +566,7 @@ async def test_browser_resolves_lost_receipt_and_restores_invalid_attachments(
         assert (
             await client.post(f"/runs/{original['run_id']}/cancel", headers=headers())
         ).status_code == 200
-        async with api.state.store.transaction() as db:
-            await db.execute(
-                message_files.delete().where(message_files.c.file_id == attachments[1])
-            )
-            await db.execute(files.delete().where(files.c.id == attachments[1]))
+        await remove_uploaded_pdf(api.state.store, attachments[1])
 
         browser = await asyncio.create_subprocess_exec(
             "node",
@@ -570,11 +590,7 @@ async def test_browser_resolves_lost_receipt_and_restores_invalid_attachments(
                 await until(revocation_requested, "Browser did not request revocation", seconds=45)
                 if done.is_set():
                     return
-                async with api.state.store.transaction() as db:
-                    await db.execute(
-                        message_files.delete().where(message_files.c.file_id == attachments[0])
-                    )
-                    await db.execute(files.delete().where(files.c.id == attachments[0]))
+                await remove_uploaded_pdf(api.state.store, attachments[0])
                 (tmp_path / "revoked").touch()
 
             async def ready():

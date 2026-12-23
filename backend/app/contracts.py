@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 RunState = Literal["queued", "running", "succeeded", "failed", "cancelled", "expired"]
 TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "expired"})
+DEFAULT_FILE_QUOTA_BYTES = 100_000_000
 DEFAULT_MODEL_MAX_TOKENS = 8_192
 MAX_TOOL_BATCH = 16
 MAX_TOOL_BATCH_BYTES = 256_000

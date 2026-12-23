@@ -1,5 +1,6 @@
 import asyncio
 import ctypes
+import hashlib
 import json
 import os
 import signal
@@ -11,6 +12,7 @@ from collections import Counter, defaultdict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -18,13 +20,16 @@ import sqlalchemy as sa
 import uvicorn
 from app.auth import FakeIdentity
 from app.auth_api import COOKIE_PREFIX
-from app.db.schema import files, runs, schedules, task_proposals
+from app.db import quota
+from app.db.schema import file_objects, files, runs, schedules, task_proposals
 from app.db.store import Store
+from app.workspace.objects import Missing, S3Config, open_objects
 from app.workspace.storage import Workspace
 from conftest import (
     FIXTURE_PASSWORD,
     ROOT,
     TEST_ORIGIN,
+    auth,
     chat_chunk,
     conversation,
     database_settings,
@@ -253,6 +258,53 @@ class ProcessHarness:
             "P41_COOKIE_SECURE": "0",
         }
 
+        self.env = {key: value for key, value in self.env.items() if not key.startswith("P1_S3_")}
+        self.env["PYTHON_DOTENV_DISABLED"] = "1"
+        self.s3 = None
+        if os.getenv("R13_TEST_BUCKET"):
+            config = self.s3 = S3Config(
+                "http://127.0.0.1:" + str(int(os.environ["R11_PORT"])),
+                os.environ["R13_TEST_BUCKET"],
+                "r13/" + uuid4().hex + "/",
+                os.environ["R11_ACCESS"],
+                os.environ["R11_SECRET"],
+            )
+            assert config.bucket.startswith("r13-test-")
+            self.env.update(
+                P1_S3_ENDPOINT=config.endpoint,
+                P1_S3_BUCKET=config.bucket,
+                P1_S3_PREFIX=config.prefix,
+                P1_S3_ACCESS_KEY=config.access_key,
+                P1_S3_SECRET_KEY=config.secret_key,
+            )
+
+    async def object_key(self, fid, state="active"):
+        async with self.store.engine.connect() as db:
+            key = (
+                await db.scalars(
+                    sa.select(file_objects.c.storage_key).where(
+                        file_objects.c.file_id == fid, file_objects.c.state == state
+                    )
+                )
+            ).one()
+        assert key.startswith(self.s3.prefix)
+        return key
+
+    async def read_object(self, key):
+        async with open_objects(self.s3) as objects:
+            try:
+                async with objects.stream(key) as chunks:
+                    return b"".join([chunk async for chunk in chunks])
+            except Missing:
+                return None
+
+    async def damage_object(self, key, data):
+        assert key.startswith(self.s3.prefix)
+        async with open_objects(self.s3) as objects:
+            await objects.delete(key)
+            if data is not None:
+                await objects.put(key, data, hashlib.sha256(data).hexdigest())
+
     async def fixture_identity(self, request):
         user = request.headers.pop("X-Demo-User", None)
         if user is not None:
@@ -293,7 +345,9 @@ class ProcessHarness:
                 self.python,
                 *args,
                 cwd=str(ROOT),
-                env=self.env | overrides,
+                env=self.env
+                | overrides
+                | {"P1_FILE_ROOT": str(self.directory / "workspaces" / name)},
                 stdout=stream,
                 stderr=subprocess.STDOUT,
                 **flags,
@@ -383,6 +437,12 @@ class ProcessHarness:
         finally:
             await self.client.aclose()
             await self.store.close()
+            if self.s3:
+                async with open_objects(self.s3) as objects:
+                    keys = [key async for key in objects.keys()]
+                    for key in keys:
+                        assert key.startswith(self.s3.prefix)
+                        await objects.delete(key)
 
 
 @pytest.fixture
@@ -523,23 +583,27 @@ async def test_real_processes_parallel_priority_api_restart_and_sse_resume(p32):
     assert sum(e["type"] == "run.state" for e in await run_events(h.client, solo)) == 1
 
 
-@pytest.mark.parametrize("effect", ["report", "proposal"])
-async def test_resumed_worker_cannot_write_after_takeover(p32, effect):
+@pytest.mark.parametrize(
+    ("effect", "retry"), [("report", False), ("report", True), ("proposal", False)]
+)
+async def test_resumed_worker_cannot_write_after_takeover(p32, effect, retry):
     h, upstream = p32
     api = await h.start_api()
     left, right = await conversation(h.client), await conversation(h.client)
-    a = await h.worker("old", "stale")
+    a = await h.worker(
+        "old",
+        "stale",
+        P0_UPSTREAM_TIMEOUT="60",
+        P33_STEP_ATTEMPTS="3" if retry or effect == "proposal" else "1",
+    )
     interrupted = await h.send(left, f"stale-{effect}")
     ready = await wait_marker(h, "stale-ready")
     saved_file = None
     if effect == "report":
         saved_file = await h.row(files, ready["file_id"])
         assert saved_file["state"] == "staged"
-        # 模拟旧进程中断时已存在的暂存和未发布最终路径。
-        for staged in (False, True):
-            path = h.store.workspace.path(saved_file, staged=staged)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b"unpublished fixture")
+        old_key = await h.object_key(saved_file["id"], "writing")
+        assert await h.read_object(old_key) is None
     b = await h.worker("replacement", "cleanup" if effect == "report" else None)
     busy = await h.send(right, "busy")
     await reached(upstream, "busy")
@@ -565,13 +629,13 @@ async def test_resumed_worker_cannot_write_after_takeover(p32, effect):
     (supplement,) = [
         row for row in response.json()["messages"] if row["content"] == "P32 supplement"
     ]
-    assert supplement["input_state"] == ("unexecuted" if saved_file else "consumed")
-    if saved_file:
+    assert supplement["input_state"] == ("unexecuted" if saved_file and not retry else "consumed")
+    if saved_file and not retry:
         assert completed["error"]["message"] == "执行中断"
         assert interrupted_row["error"]["code"] == "worker_interrupted"
         assert "followup_run_id" not in original[-1]["data"]
         assert await wait_marker(h, "cleanup-failed") == saved_file["id"]
-        assert (await h.row(files, saved_file["id"]))["state"] == "cleanup"
+        assert (await h.row(files, saved_file["id"]))["state"] == "deleted"
         release_marker(h, "cleanup-release")
 
         async def cleaned():
@@ -588,6 +652,10 @@ async def test_resumed_worker_cannot_write_after_takeover(p32, effect):
             )
             == 1
         )
+    if retry:
+        active_key = await h.object_key(saved_file["id"])
+        assert active_key != old_key
+        assert await h.read_object(active_key) == REPORT.encode()
     release_marker(h, "stale-release")
     a.resume()
     fenced = await wait_marker(h, "stale-result")
@@ -606,16 +674,27 @@ async def test_resumed_worker_cannot_write_after_takeover(p32, effect):
     )
     assert await run_events(h.client, interrupted) == original
     assert upstream.calls[f"stale-{effect}"] == 1
+    if retry:
+        assert upstream.calls["supplement"] == 1
     assert [e["type"] for e in original].count("task.proposed") == int(effect == "proposal")
-    assert not [e for e in original if e["type"] == "artifact.created"]
+    assert len([e for e in original if e["type"] == "artifact.created"]) == int(retry)
     listing = await h.client.get(
         "/task-proposals", headers=headers(), params={"conversation_id": left}
     )
     assert len(listing.json()["proposals"]) == int(effect == "proposal")
     if saved_file:
-        assert not any(
-            h.store.workspace.path(saved_file, staged=staged).exists() for staged in (False, True)
-        )
+        async with h.store.engine.connect() as db:
+            assert await quota.balance(db, auth()) == (len(REPORT.encode()) * int(retry),) * 2
+        assert await h.read_object(old_key) == REPORT.encode()
+        if retry:
+            assert await h.object_key(saved_file["id"]) == active_key
+            assert await h.read_object(active_key) == REPORT.encode()
+            release_marker(h, "cleanup-release")
+        else:
+            assert await h.row(files, saved_file["id"]) is None
+            assert (
+                await h.client.get(f"/files/{saved_file['id']}/content", headers=headers())
+            ).status_code == 404
 
 
 @pytest.mark.parametrize("outcome", ["verified", "lost", "unreachable"])

@@ -6,13 +6,14 @@ from pydantic import Field, model_validator
 from app.agent.tools import ToolDefinition
 from app.auth import AuthContext
 from app.contracts import StrictModel, failure
+from app.db import file_repository as attachments_db
 from app.db.execution import interrupted
-from app.db.file_access import readable_file
+from app.db.file_access import PDF_TYPE, readable_file
 from app.db.schema import conversations, files, run_files, schedules, steps, task_proposals
 from app.db.store import IdempotencyConflict, iso_utc, new_id, timestamp
 from app.schedules import Instruction, LocalTime, Timezone, Weekday, weekly_occurrence
 from app.tasks import Attachments, TaskConflict, Title, fingerprint
-from app.workspace.storage import PDF_TYPE, FileError
+from app.workspace.io import FileError
 
 ProposalStatus = Literal["pending", "confirmed", "rejected"]
 
@@ -202,7 +203,7 @@ class TaskProposalService:
             for file_id in ids
         ]
         if choices and row["status"] == "pending" and row["source_run_id"]:
-            authorized = await self.store.workspace._inputs(db, auth, row["source_run_id"])
+            authorized = await attachments_db.run_inputs(db, auth, row["source_run_id"])
             detail["available_attachments"] = [
                 {"id": item["id"], "name": item["name"]}
                 for item in authorized

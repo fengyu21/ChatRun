@@ -2,8 +2,6 @@ import asyncio
 from dataclasses import replace
 
 import sqlalchemy as sa
-from app.agent.tools import ToolExecutionContext
-from app.db.run_lease import RunLease
 from app.db.schema import files
 from conftest import (
     auth,
@@ -14,6 +12,7 @@ from conftest import (
     queue_chat,
     wait_run,
 )
+from report_fixture import selected_key, start_report
 from test_p1_documents import run_events
 from test_p1_files import live_api, paper, pdf_upload, upload_headers
 
@@ -29,26 +28,29 @@ async def test_recovery_of_unpublished_files_is_repeatable(tmp_path):
         assert uploaded.status_code == 201
         original_id = uploaded.json()["id"]
 
-        old_upload, _ = await workspace.reserve_upload(
+        old_upload, _ = await workspace.uploads.reserve_upload(
             auth(), "lost", "lost.pdf", len(original), upload_headers(original)["X-File-SHA256"]
         )
-        with workspace.open_stage(old_upload) as file:
-            file.write(original)
-        await workspace.move_into_place(old_upload)
+        key = await workspace.uploads.register_object(auth(), old_upload)
+        await workspace.objects.put(key, original, old_upload["sha256"])
+        async with store.transaction() as db:
+            await db.execute(
+                files.update()
+                .where(files.c.id == old_upload["id"])
+                .values(upload_deadline=sa.func.clock_timestamp())
+            )
 
         run_id = await queue_chat(store, conv, "interrupted")
         run = await store.claim_run("old-worker", 30, run_id=run_id)
-        step_id = await store.start_step(run, "tool", 1, tool_name="create_report")
-        staged = await workspace.stage_report(
-            ToolExecutionContext(
-                run_id, step_id, "call", "tenant-a", "user-a", lease=RunLease.from_run(run)
-            ),
+        ctx = await start_report(store, run, "interrupted", "# Not published\n")
+        staged = await workspace.reports.stage_report(
+            ctx,
             "interrupted.md",
             b"# Not published\n",
         )
-        await workspace.move_into_place(staged)
-        assert workspace.path(staged).exists()
-        assert workspace.path(old_upload).exists()
+        staged_key = await selected_key(store, staged["id"])
+        assert staged_key in workspace.objects.data
+        assert key in workspace.objects.data
         await expire_legacy_lease(store, run_id)
     for _ in range(2):
         async with live_api(settings) as (api, client):
@@ -64,7 +66,11 @@ async def test_recovery_of_unpublished_files_is_repeatable(tmp_path):
                 resource = await client.get(f"/files/{row['id']}/content", headers=headers())
                 assert resource.status_code == 404
                 async with asyncio.timeout(4):
-                    while api.state.store.workspace.path(row).exists():  # noqa: ASYNC110
+                    while (  # noqa: ASYNC110
+                        key in workspace.objects.data
+                        if row is old_upload
+                        else staged_key in workspace.objects.data
+                    ):
                         await asyncio.sleep(0.02)
             assert (
                 await client.get(f"/files/{original_id}/content", headers=headers())
@@ -73,11 +79,11 @@ async def test_recovery_of_unpublished_files_is_repeatable(tmp_path):
 
 async def test_tcp_disconnect_releases_upload_quota_and_key(tmp_path, monkeypatch):
     data = paper("complete upload after disconnect")
-    settings = replace(await database_settings(tmp_path), file_quota_bytes=len(data))
+    settings = await database_settings(tmp_path, file_quota_bytes=len(data))
     async with live_api(settings) as (api, client):
         workspace = api.state.store.workspace
         ready = asyncio.Event()
-        reserve = workspace.reserve_upload
+        reserve = workspace.uploads.reserve_upload
 
         async def inspect_reservation(*args):
             result = await reserve(*args)
@@ -85,7 +91,7 @@ async def test_tcp_disconnect_releases_upload_quota_and_key(tmp_path, monkeypatc
                 ready.set()
             return result
 
-        monkeypatch.setattr(workspace, "reserve_upload", inspect_reservation)
+        monkeypatch.setattr(workspace.uploads, "reserve_upload", inspect_reservation)
         host, port = client.base_url.host, client.base_url.port
         _reader, writer = await asyncio.open_connection(host, port)
         wire_headers = upload_headers(data) | {

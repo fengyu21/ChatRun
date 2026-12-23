@@ -1,5 +1,6 @@
 """在生产 worker 入口前安装可控的故障屏障。"""
 
+import hashlib
 import os
 
 from app.agent.web_search import TavilyWebSearch
@@ -8,7 +9,8 @@ from app.db.execution import RunExecution
 from app.db.store import Store
 from app.task_proposals import TaskProposalService
 from app.worker import main
-from app.workspace.storage import Workspace
+from app.workspace.objects import S3Objects, Unknown
+from app.workspace.reports import Reports
 from p32_worker_probe import barrier, mark
 
 MODE = os.environ["P32_PROBE_MODE"]
@@ -25,6 +27,12 @@ def after_step():
     async def finish(self, lease, step_id, *args, **kwargs):
         result = await original(self, lease, step_id, *args, **kwargs)
         output = kwargs.get("output")
+        if (
+            isinstance(output, ToolResult)
+            and output.name == "create_report"
+            and MODE == "report-committed"
+        ):
+            await stop_at(step_id=step_id, file_id=output.result["file_id"])
         match = (
             isinstance(output, ModelResponse) and output.tool_calls and MODE == "model-committed"
         ) or (
@@ -40,28 +48,45 @@ def after_step():
 
 
 def report_stage():
-    original = Workspace._write_staged_report
+    original = Reports._write_staged_report
 
     async def write(self, row, content):
+        if MODE in ("report-lost", "report-conflict"):
+            await original(self, row, content)
+            if MODE == "report-conflict":
+                await original(self, row, content)
+                raise AssertionError("conditional replay overwrote the report")
+            raise Unknown
         if MODE == "report-written":
             await original(self, row, content)
         elif MODE == "report-partial":
-            with self.open_stage(row) as stream:
-                stream.write(content[:5])
+            await self.objects.put(
+                row["object_key"], content[:5], hashlib.sha256(content[:5]).hexdigest()
+            )
         await stop_at(file_id=row["id"], step_id=row["step_id"])
 
-    Workspace._write_staged_report = write
+    Reports._write_staged_report = write
 
 
-def after_move():
-    original = Workspace.move_into_place
+def after_select():
+    original = Reports.stage_report
 
-    async def move(self, row):
-        await original(self, row)
-        if row["kind"] == "artifact":
-            await stop_at(file_id=row["id"], step_id=row["step_id"])
+    async def stage(self, *args):
+        row = await original(self, *args)
+        await stop_at(file_id=row["id"], step_id=row["step_id"])
+        return row
 
-    Workspace.move_into_place = move
+    Reports.stage_report = stage
+
+
+def pending_put():
+    original = S3Objects.put
+
+    async def put(self, *args):
+        await original(self, *args)
+        await stop_at()
+
+    S3Objects.put = put
 
 
 def after_proposal():
@@ -135,9 +160,13 @@ if __name__ == "__main__":
         "model-committed": after_step,
         "search-committed": after_step,
         "report-reserved": report_stage,
+        "report-lost": report_stage,
+        "report-conflict": report_stage,
         "report-partial": report_stage,
         "report-written": report_stage,
-        "report-moved": after_move,
+        "report-selected": after_select,
+        "report-committed": after_step,
+        "report-pending": pending_put,
         "proposal": after_proposal,
         "retry": after_error,
         "registered": before_send,

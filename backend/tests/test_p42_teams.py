@@ -5,7 +5,7 @@ import os
 import httpx
 import pytest
 import sqlalchemy as sa
-from app.db.schema import memberships, team_invitations
+from app.db.schema import memberships, team_invitations, workspace_quotas
 from conftest import ROOT, database_settings, running_app
 from test_p1_files import live_api
 from test_p41_auth import login, register, write_scope
@@ -22,6 +22,7 @@ async def test_team_invitation_ownership_and_concurrent_acceptance(tmp_path):
             a = await login(alice, "team-alice")
             await register(bob, "team-bob")
             b = await login(bob, "team-bob")
+            personal_id = b["tenant_id"]
             await register(carol, "team-carol")
             c = await login(carol, "team-carol")
             created = await alice.post(
@@ -84,6 +85,43 @@ async def test_team_invitation_ownership_and_concurrent_acceptance(tmp_path):
                         )
                     )
                     == 1
+                )
+            personal = (
+                await bob.post(
+                    "/auth/tenant", json={"tenant_id": personal_id}, headers=write_scope(b)
+                )
+            ).json()
+            owner = sa.and_(
+                workspace_quotas.c.tenant_id == team, workspace_quotas.c.user_id == b["user_id"]
+            )
+            async with api.state.store.transaction() as db:
+                assert (
+                    await db.scalar(
+                        sa.select(sa.func.count())
+                        .select_from(workspace_quotas)
+                        .where(workspace_quotas.c.tenant_id == team)
+                    )
+                    == 2
+                )
+                assert (
+                    await db.scalar(sa.select(workspace_quotas.c.allocated_bytes).where(owner)) == 0
+                )
+                await db.execute(workspace_quotas.update().where(owner).values(allocated_bytes=42))
+                await db.execute(
+                    memberships.update()
+                    .where(memberships.c.tenant_id == team, memberships.c.user_id == b["user_id"])
+                    .values(status="inactive")
+                )
+            assert (
+                await alice.post(invite, json={"username": "team-bob"}, headers=write_scope(a))
+            ).json() == {"state": "pending"}
+            pending = (await bob.get("/team-invitations")).json()["invitations"]
+            again = f"/team-invitations/{pending[0]['id']}/accept"
+            assert (await bob.post(again, headers=write_scope(personal))).status_code == 200
+            async with api.state.store.engine.connect() as db:
+                assert (
+                    await db.scalar(sa.select(workspace_quotas.c.allocated_bytes).where(owner))
+                    == 42
                 )
         finally:
             await asyncio.gather(*(client.aclose() for client in clients))

@@ -30,6 +30,7 @@ from app.contracts import (
 from app.db.schema import database_engine, login_credentials, memberships, messages, runs, tenants
 from app.db.store import Store
 from app.seed import seed_identities
+from app.workspace.objects import Conflict, IntegrityError, Missing, ObjectInfo
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -63,6 +64,50 @@ async def seed_login_credentials(store):
                 for auth in FakeIdentity().identities.values()
             ],
         )
+
+
+class MemoryObjects:
+    async def probe(self):
+        pass
+
+    def __init__(self):
+        self.data = {}
+
+    def new_key(self):
+        return "test/" + uuid4().hex
+
+    async def put(self, key, data, sha256):
+        if key in self.data:
+            raise Conflict
+        if hashlib.sha256(data).hexdigest() != sha256:
+            raise IntegrityError
+        self.data[key] = data
+
+    async def head(self, key):
+        if key not in self.data:
+            raise Missing
+        data = self.data[key]
+        return ObjectInfo(len(data), hashlib.sha256(data).hexdigest())
+
+    @asynccontextmanager
+    async def stream(self, key):
+        async def chunks():
+            if key not in self.data:
+                raise Missing
+            yield self.data[key]
+
+        yield chunks()
+
+    async def delete(self, key):
+        self.data.pop(key, None)
+
+
+OBJECTS = {}
+
+
+def fixture_objects(settings):
+    if settings.s3 is None:
+        return OBJECTS.setdefault(settings.database_schema, MemoryObjects())
 
 
 CURRENT_URL = ""
@@ -273,6 +318,7 @@ async def database_scope(postgres_url):
     global CURRENT_URL
     CURRENT_URL = postgres_url
     DATABASES.clear()
+    OBJECTS.clear()
     yield
     engine = database_engine(postgres_url)
     try:
@@ -291,7 +337,7 @@ def migrate(connection):
     command.upgrade(config, "head")
 
 
-async def database_settings(path, *, seed=True):
+async def database_settings(path, *, seed=True, file_quota_bytes=Settings.file_quota_bytes):
     key = str(path)
     if key not in DATABASES:
         schema = "test_" + hashlib.sha256(key.encode()).hexdigest()[:16]
@@ -299,6 +345,7 @@ async def database_settings(path, *, seed=True):
             database_url=CURRENT_URL,
             database_schema=schema,
             file_root=path / "workspace",
+            file_quota_bytes=file_quota_bytes,
             worker_poll_interval=0.03,
         )
         DATABASES[key] = settings
@@ -310,7 +357,7 @@ async def database_settings(path, *, seed=True):
         finally:
             await engine.dispose()
         if seed:
-            store = Store(CURRENT_URL, schema)
+            store = Store(CURRENT_URL, schema, execution_settings=settings)
             try:
                 await seed_identities(store)
             finally:
@@ -342,7 +389,9 @@ async def running_app(
     embedded_worker=True,
     **options,
 ):
-    settings = await database_settings(path, seed=seed)
+    settings = await database_settings(
+        path, seed=seed, file_quota_bytes=options.get("file_quota_bytes", Settings.file_quota_bytes)
+    )
     if "upstream_timeout" in options:
         options.setdefault("model_timeout", options["upstream_timeout"])
     settings = replace(settings, **options)
@@ -358,6 +407,7 @@ async def running_app(
     api = create_app(
         settings,
         model=active_model,
+        objects=fixture_objects(settings),
         search=search,
         identity=identity if login or identity is not None else FakeIdentity(),
         tools=tools,

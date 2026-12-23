@@ -3,11 +3,11 @@
 import asyncio
 
 import sqlalchemy as sa
-from app.agent.tools import ToolExecutionContext
 from app.contracts import ModelResponse
-from app.db.run_lease import RunLease
+from app.db import quota
 from app.db.schema import execution_parts, files, messages, runs
 from conftest import StubModel, conversation, headers, parse_sse, running_app, submit, wait_run
+from report_fixture import start_report
 from test_p2_context import WireModel, output
 
 
@@ -135,37 +135,21 @@ async def concurrent_report_reservations(tmp_path, monkeypatch):
             run_id = response.json()["run_id"]
             run = await store.claim_run(worker, 30, run_id=run_id)
             assert run["id"] == run_id
-            step = await store.start_step(run, "tool", 1, tool_name="create_report")
-            contexts.append(
-                ToolExecutionContext(
-                    run_id,
-                    step,
-                    "call",
-                    run["tenant_id"],
-                    run["user_id"],
-                    lease=RunLease.from_run(run),
-                )
-            )
+            contexts.append(await start_report(store, run, "probe", "x" * 60))
 
-        reserve = workspace._reserve_quota
-        both_checked = asyncio.Event()
+        reserve = quota.reserve
+        barrier = asyncio.Barrier(2)
         checks = []
 
         async def pause_after_check(db, owner, size):
+            await asyncio.wait_for(barrier.wait(), 5)
             await reserve(db, owner, size)
             checks.append(size)
-            if len(checks) == 2:
-                both_checked.set()
-            # Bound the wait so the first writer can commit after the P1 fix serializes checks.
-            try:
-                await asyncio.wait_for(both_checked.wait(), 3)
-            except TimeoutError:
-                pass
 
-        monkeypatch.setattr(workspace, "_reserve_quota", pause_after_check)
+        monkeypatch.setattr(quota, "reserve", pause_after_check)
         async with asyncio.timeout(12):
             results = await asyncio.gather(
-                *(workspace.stage_report(ctx, "probe.md", b"x" * 60) for ctx in contexts),
+                *(workspace.reports.stage_report(ctx, "probe.md", b"x" * 60) for ctx in contexts),
                 return_exceptions=True,
             )
         async with store.engine.connect() as db:

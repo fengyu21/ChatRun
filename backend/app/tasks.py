@@ -5,10 +5,12 @@ import sqlalchemy as sa
 from pydantic import Field, StringConstraints, model_validator
 
 from app.contracts import TERMINAL_STATES, FileId, StrictModel
+from app.db import file_repository as attachments_db
+from app.db.file_access import PDF_TYPE
 from app.db.schema import schedules, task_files, task_run_requests, tasks
 from app.db.store import IdempotencyConflict, ResourceNotFound, encode, iso_utc, new_id
 from app.schedules import Instruction, schedule_summary
-from app.workspace.storage import PDF_TYPE, FileError
+from app.workspace.io import FileError
 
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 Attachments = Annotated[list[FileId], Field(max_length=12)]
@@ -44,7 +46,7 @@ class TaskService:
 
     async def validate_attachments(self, db, auth, ids, *, check_membership=True):
         try:
-            attachments = await self.store.resolve_files(
+            attachments = await attachments_db.resolve_files(
                 db, auth, ids, check_membership=check_membership
             )
         except ResourceNotFound as exc:
@@ -64,7 +66,7 @@ class TaskService:
             created_at=target["created_at"],
         )
         await db.execute(tasks.insert().values(**task))
-        await self.store.snapshot_files(db, task, task_files, task["id"], attachment_ids)
+        await attachments_db.snapshot_files(db, task, task_files, task["id"], attachment_ids)
         return task
 
     async def _task(self, db, auth, task_id):
@@ -123,7 +125,7 @@ class TaskService:
                         self.store._scope(task_files, auth), task_files.c.task_id == task_id
                     )
                 )
-                await self.store.snapshot_files(db, task, task_files, task_id, ids)
+                await attachments_db.snapshot_files(db, task, task_files, task_id, ids)
             await db.execute(tasks.update().where(tasks.c.id == task_id).values(**changes))
             return await self._task_details(db, auth, task | changes)
 

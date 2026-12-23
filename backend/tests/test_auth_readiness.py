@@ -78,7 +78,12 @@ async def test_ready_real_postgres_without_redis(tmp_path):
     async with running_app(tmp_path, embedded_worker=False, redis_url="") as (_, client):
         response = await client.get("/readyz")
         assert response.status_code == 200
-        assert response.json() == {"status": "ok", "postgres": "ok", "redis": "disabled"}
+        assert response.json() == {
+            "status": "ok",
+            "postgres": "ok",
+            "redis": "disabled",
+            "s3": "ok",
+        }
 
 
 @pytest.mark.parametrize(
@@ -91,9 +96,15 @@ async def test_ready_real_postgres_without_redis(tmp_path):
         ("timeout", "timeout", 503, "unavailable"),
     ],
 )
-async def test_dependency_readiness(pg, redis, code, status):
+@pytest.mark.parametrize("s3", ["ok", "error", "timeout", "missing"])
+async def test_dependency_readiness(pg, redis, code, status, s3):
     api = create_app(
-        Settings(redis_url="redis://redis.invalid", redis_timeout=0.05, worker_db_timeout=0.05)
+        Settings(
+            redis_url="redis://redis.invalid",
+            redis_timeout=0.05,
+            worker_db_timeout=0.05,
+            s3_probe_timeout=0.05,
+        )
     )
     calls = []
 
@@ -119,6 +130,9 @@ async def test_dependency_readiness(pg, redis, code, status):
         return await probe("redis", redis)
 
     api.state.store = SimpleNamespace(
+        workspace=SimpleNamespace(
+            objects=None if s3 == "missing" else SimpleNamespace(probe=lambda: probe("s3", s3))
+        ),
         engine=SimpleNamespace(connect=connect),
         streams=SimpleNamespace(client=SimpleNamespace(ping=ping)),
     )
@@ -129,10 +143,11 @@ async def test_dependency_readiness(pg, redis, code, status):
         assert calls == []
         async with asyncio.timeout(1):
             response = await client.get("/readyz")
-        assert sorted(calls) == ["pg", "redis"]
+        assert sorted(calls) == ["pg", "redis"] + ([] if s3 == "missing" else ["s3"])
         assert response.status_code == code
         assert response.json() == {
-            "status": status,
+            "status": "degraded" if status == "ok" and s3 != "ok" else status,
+            "s3": "disabled" if s3 == "missing" else "ok" if s3 == "ok" else "unavailable",
             "postgres": "ok" if pg == "ok" else "unavailable",
             "redis": "ok" if redis == "ok" else "degraded",
         }
@@ -146,4 +161,4 @@ async def test_ready_real_dependencies(tmp_path, redis_container):
     ):
         response = await client.get("/readyz")
         assert response.status_code == 200
-        assert response.json() == {"status": "ok", "postgres": "ok", "redis": "ok"}
+        assert response.json() == {"status": "ok", "postgres": "ok", "redis": "ok", "s3": "ok"}

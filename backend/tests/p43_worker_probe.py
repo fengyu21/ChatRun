@@ -8,7 +8,7 @@ from app.contracts import ToolResult
 from app.db.execution import RunExecution
 from app.db.store import Store
 from app.worker import main
-from app.workspace.storage import Workspace
+from app.workspace.reports import Reports
 from p32_worker_probe import barrier, mark, mode
 
 
@@ -57,13 +57,13 @@ def install():
 
         ToolRegistry.dispatch = dispatch
     elif mode == "report-written":
-        original = Workspace._write_staged_report
+        original = Reports._write_staged_report
 
         async def write(self, row, content):
             await original(self, row, content)
             await stop(row["run_id"], row["step_id"])
 
-        Workspace._write_staged_report = write
+        Reports._write_staged_report = write
     elif mode == "retry":
         original = RunExecution.record_error
 

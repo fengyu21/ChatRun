@@ -240,33 +240,64 @@ async def test_batch_survives_crash_and_keeps_ordered_clipped_results(p33, mode)
 
 
 @pytest.mark.parametrize(
-    "mode", ["report-reserved", "report-partial", "report-written", "report-moved"]
+    "mode",
+    [
+        "report-reserved",
+        "report-partial",
+        "report-written",
+        "report-selected",
+        "report-pending",
+        "report-committed",
+    ],
 )
 async def test_report_recovers_the_same_reservation_and_publishes_once(p33, mode):
     h, upstream = p33
     conv = await conversation(h.client)
     a = await h.worker("a", mode, **CONTROLLED_LEASE)
-    run_id = await h.send(conv, "two-reports" if mode == "report-moved" else "report-only")
+    run_id = await h.send(conv, "two-reports" if mode == "report-selected" else "report-only")
     fault = await wait_marker(h, "p33-fault")
+    if mode == "report-pending":
+        async with h.store.engine.connect() as db:
+            fid, sid = (
+                await db.execute(
+                    sa.select(files.c.id, files.c.step_id).where(files.c.run_id == run_id)
+                )
+            ).one()
+            fault = dict(file_id=fid, step_id=sid)
     report = await h.row(files, fault["file_id"])
     assert report["state"] == "staged"
     download = f"/files/{report['id']}/content"
     assert (await h.client.get(download, headers=headers())).status_code == 404
     active = await h.row(runs, run_id)
     await a.kill()
-    # The publication probe can hold the Run lock. Expire it after killing the owner.
     await expire_stopped_lease(h, run_id, active["fencing_token"])
     await h.worker("b", "plain", **CONTROLLED_LEASE)
     public, trace, rows = await execution(h, run_id)
     assert {item["id"] for item in public["artifacts"]} == {
         e["data"]["file_id"] for e in trace if e["type"] == "artifact.created"
     }
-    assert len(public["artifacts"]) == (2 if mode == "report-moved" else 1)
+    assert len(public["artifacts"]) == (2 if mode == "report-selected" else 1)
     data = (await h.client.get(download, headers=headers())).text
     assert data == (REPORT if report["name"] == "Evidence.md" else REPORT + "B")
     step = next(r for r in rows if r["id"] == fault["step_id"])
     assert step["attempt"] == (2 if mode in {"report-reserved", "report-partial"} else 1)
-    assert len(upstream.requests["two-reports" if mode == "report-moved" else "report-only"]) == 2
+    assert (
+        len(upstream.requests["two-reports" if mode == "report-selected" else "report-only"]) == 2
+    )
+
+
+@pytest.mark.parametrize("mode", ["report-lost", "report-conflict"])
+async def test_report_put_unknown_reconciles_without_new_attempt(p33, mode):
+    h, upstream = p33
+    await h.worker("writer", mode, **CONTROLLED_LEASE)
+    run_id = await h.send(await conversation(h.client), "report-only")
+    public, trace, rows = await execution(h, run_id)
+    (report,) = public["artifacts"]
+    assert await h.read_object(await h.object_key(report["id"])) == REPORT.encode()
+    assert sum(e["type"] == "artifact.created" for e in trace) == 1
+    (tool_step,) = [r for r in rows if r["tool_name"] == "create_report"]
+    assert tool_step["attempt"] == 1
+    assert len(upstream.requests["report-only"]) == 2
 
 
 async def test_tool_receipt_recovers_original_fields_after_user_edit_and_reject(p33):

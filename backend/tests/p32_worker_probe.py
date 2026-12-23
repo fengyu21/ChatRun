@@ -1,7 +1,6 @@
 """Process-only fault barriers. Runs the normal worker with selected I/O delayed."""
 
 import asyncio
-import contextvars
 import json
 import os
 from pathlib import Path
@@ -13,11 +12,11 @@ from app.db.run_lease import LeaseLost
 from app.db.store import Store
 from app.task_proposals import TaskProposalService
 from app.worker import main
-from app.workspace.storage import Workspace
+from app.workspace.cleanup import ObjectCleanup
+from app.workspace.reports import Reports
 
 root = Path(os.environ["P32_PROBE_DIR"])
 mode = os.environ["P32_PROBE_MODE"]
-report_context = contextvars.ContextVar("report_context")
 
 
 def mark(name, data=True):
@@ -82,29 +81,25 @@ async def stale_writes(store, run, context, verdict):
 
 
 def stale_barriers():
-    stage = Workspace.stage_report
-    disk_write = Workspace._write_staged_report
+    stage = Reports.stage_report
+    put = Reports._write_staged_report
     propose = TaskProposalService.propose_from_tool
     renew = Store.renew_lease
 
     async def capture(self, context, name, content):
-        token = report_context.set(context)
-        try:
-            return await stage(self, context, name, content)
-        finally:
-            report_context.reset(token)
-
-    async def late_disk(self, row, content):
-        context = report_context.get()
         run = await cached_run(self.store, context)
-        mark("stale-ready", {"file_id": row["id"]})
-        await barrier("stale-release")
         try:
-            await disk_write(self, row, content)
+            result = await stage(self, context, name, content)
         except LeaseLost:
             await stale_writes(self.store, run, context, {"report": "fenced"})
             raise
         await stale_writes(self.store, run, context, {"report": "accepted"})
+        return result
+
+    async def late_put(self, row, content):
+        mark("stale-ready", {"file_id": row["id"]})
+        await barrier("stale-release")
+        await put(self, row, content)
 
     async def late_proposal(self, body, context):
         if body.title != "stale-proposal":
@@ -125,22 +120,22 @@ def stale_barriers():
             await barrier("stale-result")
         return await renew(self, lease, seconds)
 
-    Workspace.stage_report = capture
-    Workspace._write_staged_report = late_disk
+    Reports.stage_report = capture
+    Reports._write_staged_report = late_put
     TaskProposalService.propose_from_tool = late_proposal
     Store.renew_lease = delay_renewal
 
 
 def cleanup_barrier():
-    unlink = Workspace._unlink_record
+    remove = ObjectCleanup._remove_object
 
-    def fail_first(self, row):
-        if row["kind"] == "artifact" and not (root / "cleanup-release.json").exists():
-            mark("cleanup-failed", row["id"])
-            raise OSError("Fixture disk cleanup failure")
-        unlink(self, row)
+    async def fail_first(self, row):
+        if not (root / "cleanup-release.json").exists():
+            mark("cleanup-failed", row.file_id)
+            raise OSError("Fixture object cleanup failure")
+        await remove(self, row)
 
-    Workspace._unlink_record = fail_first
+    ObjectCleanup._remove_object = fail_first
 
 
 def lost_renewal():

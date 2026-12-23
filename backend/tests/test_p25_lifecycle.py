@@ -8,11 +8,11 @@ import pytest
 import sqlalchemy as sa
 from app.agent.context import ATTACHMENT_METADATA
 from app.contracts import ModelResponse, ToolCall
+from app.db import quota
 from app.db.schema import (
     context_checkpoints,
     deleted_schedule_keys,
-    file_cleanup,
-    files,
+    file_objects,
     idempotency_keys,
     message_files,
     messages,
@@ -26,8 +26,9 @@ from app.db.schema import (
 from app.db.schema import (
     run_events as events_table,
 )
-from app.workspace.storage import Workspace
-from conftest import ROOT, StubModel, conversation, database_settings, headers, submit
+from app.workspace.cleanup import ObjectCleanup
+from conftest import ROOT, StubModel, auth, conversation, database_settings, headers, submit
+from report_fixture import selected_key
 from test_p1_documents import run_events, submit_paper
 from test_p1_files import live_api, paper, pdf_upload
 from test_p1_schedules import FRIDAY, WEEK, Clock, create
@@ -59,7 +60,12 @@ class FixtureModel(StubModel):
 
 async def settings_for(path, **options):
     return replace(
-        await database_settings(path), schedule_scan_interval=3600, repair_interval=3600, **options
+        await database_settings(
+            path, **{k: v for k, v in options.items() if k == "file_quota_bytes"}
+        ),
+        schedule_scan_interval=3600,
+        repair_interval=3600,
+        **options,
     )
 
 
@@ -92,12 +98,6 @@ async def artifact(client, conv, ids=()):
     assert result["state"] == "succeeded", result
     (record,) = result["artifacts"]
     return run_id, record["id"]
-
-
-async def file_row(store, file_id):
-    async with store.engine.connect() as db:
-        row = (await db.execute(sa.select(files).where(files.c.id == file_id))).mappings().one()
-    return dict(row)
 
 
 async def test_edit_keeps_due_occurrence_and_run_snapshots(tmp_path):
@@ -486,9 +486,8 @@ async def test_delete_conversation_removes_its_report_references_and_keeps_other
         assert result["state"] == "succeeded", result.get("error")
         report = result["artifacts"][0]["id"]
         old_trace = await run_events(client, run_id)
-        report_row = await file_row(store, report)
-        left_report = store.workspace.path(report_row)
-        assert await asyncio.to_thread(left_report.read_text, encoding="utf-8") == REPORT
+        left_report = await selected_key(store, report)
+        assert store.workspace.objects.data[left_report].decode() == REPORT
         a_chat = await submit(client, left, "Continue", key="left-key")
         assert (await terminal(client, a_chat.json()["run_id"]))["state"] == "succeeded"
         b_chat = await submit_paper(client, right, "Reference this report", [report])
@@ -514,7 +513,7 @@ async def test_delete_conversation_removes_its_report_references_and_keeps_other
                 )
             )
         assert (await remove(client, "conversations", left)).status_code == 204
-        assert not left_report.exists()
+        assert left_report not in store.workspace.objects.data
         assert (await remove(client, "conversations", left)).status_code == 404
         for resource in (
             f"/conversations/{left}/messages",
@@ -575,7 +574,14 @@ async def test_delete_conversation_removes_its_report_references_and_keeps_other
                     )
                     == 0
                 )
-            assert await db.scalar(sa.select(sa.func.count()).select_from(file_cleanup)) == 0
+            assert (
+                await db.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(file_objects)
+                    .where(file_objects.c.state == "cleanup")
+                )
+                == 0
+            )
         evidence(
             "p25-conversation-deletion",
             dict(
@@ -601,11 +607,8 @@ async def test_report_cleanup_is_transactional_and_recovered_after_restart(tmp_p
         store = api.state.store
         conv, target = await conversation(client), await conversation(client)
         old_run, report = await artifact(client, conv)
-        row = await file_row(store, report)
-        path = store.workspace.path(row)
-        staged = store.workspace.path(row, staged=True)
-        await asyncio.to_thread(staged.parent.mkdir, parents=True, exist_ok=True)
-        await asyncio.to_thread(staged.write_text, REPORT, encoding="utf-8")
+        key = await selected_key(store, report)
+        data = store.workspace.objects.data
 
         async def fail_at_commit(_db, _where):
             raise RuntimeError("simulate deletion failure after removing metadata")
@@ -614,35 +617,63 @@ async def test_report_cleanup_is_transactional_and_recovered_after_restart(tmp_p
             fault.setattr(store, "record_deleted_schedule_keys", fail_at_commit)
             assert (await remove(client, "conversations", conv)).status_code == 500
         assert (await client.get(f"/files/{report}/content", headers=headers())).text == REPORT
-        assert path.exists() and staged.exists()
+        assert data[key] == REPORT.encode()
         assert (await run_detail(client, old_run))["state"] == "succeeded"
         async with store.engine.connect() as db:
-            assert await db.scalar(sa.select(sa.func.count()).select_from(file_cleanup)) == 0
+            assert (
+                await db.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(file_objects)
+                    .where(file_objects.c.state == "cleanup")
+                )
+                == 0
+            )
 
         async def interrupted(_self, _keys=None):
             return
 
         with monkeypatch.context() as lost_after_commit:
-            lost_after_commit.setattr(Workspace, "collect_deleted", interrupted)
+            lost_after_commit.setattr(ObjectCleanup, "collect_deleted", interrupted)
             assert (await remove(client, "conversations", conv)).status_code == 204
             assert (
                 await client.get(f"/files/{report}/content", headers=headers())
             ).status_code == 404
-            assert path.exists() and staged.exists()
+            assert data[key] == REPORT.encode()
             async with store.engine.connect() as db:
-                assert await db.scalar(sa.select(file_cleanup.c.size_bytes)) == len(REPORT.encode())
+                assert await db.scalar(
+                    sa.select(file_objects.c.size_bytes).where(file_objects.c.state == "cleanup")
+                ) == len(REPORT.encode())
+                assert await quota.balance(db, auth()) == (len(REPORT.encode()),) * 2
             blocked = await submit_paper(client, target, "Export a report")
-            assert (await terminal(client, blocked))["error"]["code"] == "file_quota_exceeded"
+            result = await terminal(client, blocked)
+            assert result["state"] == "succeeded" and not result.get("artifacts")
+            assert not any(
+                e["type"] == "artifact.created" for e in await run_events(client, blocked)
+            )
+            async with store.engine.connect() as db:
+                output = await db.scalar(
+                    sa.select(steps.c.output).where(
+                        steps.c.run_id == blocked, steps.c.tool_name == "create_report"
+                    )
+                )
+                assert "file_quota_exceeded" in output
+                assert await quota.balance(db, auth()) == (len(REPORT.encode()),) * 2
 
     async with live_api(settings, model=FixtureModel()) as (api, client):
         async with asyncio.timeout(5):
             while True:
                 async with api.state.store.engine.connect() as db:
-                    jobs = await db.scalar(sa.select(sa.func.count()).select_from(file_cleanup))
+                    jobs = await db.scalar(
+                        sa.select(sa.func.count())
+                        .select_from(file_objects)
+                        .where(file_objects.c.state == "cleanup")
+                    )
                 if jobs == 0:
                     break
                 await asyncio.sleep(0.025)
-        assert not path.exists() and not staged.exists()
+        assert key not in data
+        async with api.state.store.engine.connect() as db:
+            assert await quota.balance(db, auth()) == (0, 0)
         _, new_report = await artifact(client, target)
         assert (await client.get(f"/files/{new_report}/content", headers=headers())).text == REPORT
         evidence(

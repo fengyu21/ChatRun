@@ -3,7 +3,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from app.contracts import DEFAULT_MODEL_MAX_TOKENS
+from app.contracts import DEFAULT_FILE_QUOTA_BYTES, DEFAULT_MODEL_MAX_TOKENS
+from app.workspace.io import MAX_UPLOAD
+from app.workspace.objects import S3Config
 
 
 @dataclass(frozen=True)
@@ -55,7 +57,18 @@ class Settings:
     max_output_chars: int = 8000
     delta_chars: int = 80
     file_root: Path = Path(__file__).resolve().parents[2] / "data" / "files"
-    file_quota_bytes: int = 100_000_000
+    file_quota_bytes: int = DEFAULT_FILE_QUOTA_BYTES
+    s3: S3Config | None = field(default=None, repr=False)
+    s3_incomplete: bool = False
+    s3_probe_timeout: float = 1.0
+    upload_slots: int = 4
+    download_slots: int = 4
+    pdf_slots: int = 2
+    pdf_cache_bytes: int = 32 * 1024 * 1024
+    pdf_cache_retention: float = 3600
+    receive_timeout: float = 60
+    upload_timeout: float = 160
+    download_timeout: float = 45
     pdf_timeout: float = 6.0
     pdf_memory_mb: int = 256
     memory_enabled: bool = True
@@ -100,7 +113,12 @@ class Settings:
             "max_output_chars",
             "delta_chars",
             "file_quota_bytes",
+            "s3_probe_timeout",
+            "pdf_cache_retention",
             "pdf_timeout",
+            "receive_timeout",
+            "upload_timeout",
+            "download_timeout",
             "pdf_memory_mb",
             "memory_user_bytes",
             "memory_project_bytes",
@@ -115,6 +133,9 @@ class Settings:
                 raise ValueError(f"{name} must be positive")
         for name in (
             "worker_concurrency",
+            "upload_slots",
+            "download_slots",
+            "pdf_slots",
             "auth_register_slots",
             "auth_register_limit",
             "auth_attempt_capacity",
@@ -122,6 +143,8 @@ class Settings:
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
+        if type(self.pdf_cache_bytes) is not int or self.pdf_cache_bytes < MAX_UPLOAD:
+            raise ValueError("pdf_cache_bytes must fit a maximum size upload")
         if self.auth_attempt_capacity < 2:
             raise ValueError("auth_attempt_capacity must fit both address and username")
         if self.input_budget <= 0:
@@ -207,7 +230,34 @@ class Settings:
         memory = os.getenv("P45_MEMORY_ENABLED", str(int(cls.memory_enabled)))
         if memory not in {"0", "1"}:
             raise ValueError("P45_MEMORY_ENABLED must be 0 or 1")
+        required = [
+            os.getenv("P1_S3_" + name, "")
+            for name in ("ENDPOINT", "BUCKET", "PREFIX", "ACCESS_KEY", "SECRET_KEY")
+        ]
+        s3 = (
+            S3Config(
+                *required,
+                region=os.getenv("P1_S3_REGION", "us-east-1"),
+                connections=int(os.getenv("P1_S3_CONNECTIONS", "8")),
+                retries=int(os.getenv("P1_S3_RETRIES", "1")),
+                connect_timeout=float(os.getenv("P1_S3_CONNECT_TIMEOUT", "3")),
+                read_timeout=float(os.getenv("P1_S3_READ_TIMEOUT", "15")),
+            )
+            if all(required)
+            else None
+        )
         return cls(
+            s3=s3,
+            s3_incomplete=any(required) and not all(required),
+            s3_probe_timeout=float(os.getenv("P1_S3_PROBE_TIMEOUT", cls.s3_probe_timeout)),
+            upload_slots=int(os.getenv("P1_UPLOAD_SLOTS", cls.upload_slots)),
+            download_slots=int(os.getenv("P1_DOWNLOAD_SLOTS", cls.download_slots)),
+            pdf_cache_bytes=int(os.getenv("P1_PDF_CACHE_BYTES", cls.pdf_cache_bytes)),
+            pdf_cache_retention=float(os.getenv("P1_PDF_CACHE_RETENTION", cls.pdf_cache_retention)),
+            pdf_slots=int(os.getenv("P1_PDF_SLOTS", cls.pdf_slots)),
+            receive_timeout=float(os.getenv("P1_RECEIVE_TIMEOUT", cls.receive_timeout)),
+            upload_timeout=float(os.getenv("P1_UPLOAD_TIMEOUT", cls.upload_timeout)),
+            download_timeout=float(os.getenv("P1_DOWNLOAD_TIMEOUT", cls.download_timeout)),
             database_url=os.getenv("DATABASE_URL", ""),
             database_schema=os.getenv("P0_DATABASE_SCHEMA", cls.database_schema),
             model_base_url=os.getenv("OPENAI_BASE_URL") or os.getenv("LLM_BASE_URL", ""),

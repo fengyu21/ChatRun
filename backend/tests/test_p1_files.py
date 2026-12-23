@@ -18,6 +18,7 @@ from conftest import (
     RecordingModel,
     conversation,
     database_settings,
+    fixture_objects,
     headers,
     seed_login_credentials,
     submit_with_headers,
@@ -138,6 +139,7 @@ async def live_api(
         port = listener.getsockname()[1]
         origin = f"http://127.0.0.1:{port}"
         settings = replace(settings, auth_origins=(*settings.auth_origins, origin))
+        options.setdefault("objects", fixture_objects(settings))
         api = create_app(settings, model=model, embedded_worker=embedded_worker, **options)
         server = uvicorn.Server(
             uvicorn.Config(
@@ -238,7 +240,7 @@ async def test_upload_concurrency_disconnect_and_commit_failure(tmp_path, monkey
         )
         custom_headers = upload_headers(data) | {"Content-Type": "multipart/form-data; boundary=p1"}
         started, release = asyncio.Event(), asyncio.Event()
-        reserve = api.state.store.workspace.reserve_upload
+        reserve = api.state.store.workspace.uploads.reserve_upload
 
         async def gated(*args):
             result = await reserve(*args)
@@ -250,7 +252,7 @@ async def test_upload_concurrency_disconnect_and_commit_failure(tmp_path, monkey
         async def truncated():
             yield prefix + data
 
-        monkeypatch.setattr(api.state.store.workspace, "reserve_upload", gated)
+        monkeypatch.setattr(api.state.store.workspace.uploads, "reserve_upload", gated)
         first = asyncio.create_task(
             client.post("/files", headers=custom_headers, content=truncated())
         )
@@ -262,15 +264,16 @@ async def test_upload_concurrency_disconnect_and_commit_failure(tmp_path, monkey
         finally:
             release.set()
         assert (await first).status_code == 422
-        monkeypatch.setattr(api.state.store.workspace, "reserve_upload", reserve)
+        monkeypatch.setattr(api.state.store.workspace.uploads, "reserve_upload", reserve)
 
-        move = api.state.store.workspace.move_into_place
+        publish = api.state.store.workspace.uploads.publish_upload
 
-        async def move_then_fail(row):
-            await move(row)
-            raise sa.exc.OperationalError("post-rename write", None, OSError("injected DB error"))
+        async def fail_before_publish(*args):
+            raise sa.exc.OperationalError("pre-publication", None, OSError("injected DB error"))
 
-        monkeypatch.setattr(api.state.store.workspace, "move_into_place", move_then_fail)
+        monkeypatch.setattr(
+            api.state.store.workspace.uploads, "publish_upload", fail_before_publish
+        )
         response = await pdf_upload(client, data)
         assert response.status_code == 503, response.text
         assert response.json()["code"] == "file_database_unavailable"
@@ -278,7 +281,7 @@ async def test_upload_concurrency_disconnect_and_commit_failure(tmp_path, monkey
         async with api.state.store.engine.connect() as db:
             assert await db.scalar(sa.select(sa.func.count()).select_from(files)) == 0
         assert not any(path.is_file() for path in settings.file_root.rglob("*"))
-        monkeypatch.setattr(api.state.store.workspace, "move_into_place", move)
+        monkeypatch.setattr(api.state.store.workspace.uploads, "publish_upload", publish)
     async with live_api(settings) as (_api, client):
         response = await pdf_upload(client, data)
         assert response.status_code == 201, response.text

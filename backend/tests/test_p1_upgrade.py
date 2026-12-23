@@ -5,7 +5,7 @@ import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
 from app.api import create_app
-from app.db.store import Store, encode
+from app.db.store import Store, encode, ensure_chat_history
 from conftest import (
     ROOT,
     auth,
@@ -28,7 +28,7 @@ async def test_pre_v2_database_is_rejected_without_changing_migrated_rows(tmp_pa
         def upgrade(connection):
             config = Config(str(ROOT / "alembic.ini"))
             config.attributes["connection"] = connection
-            command.upgrade(config, "head")
+            command.upgrade(config, "0024_workspace_objects")
 
         async with store.transaction() as db:
             await db.run_sync(downgrade)
@@ -75,11 +75,18 @@ async def test_pre_v2_database_is_rejected_without_changing_migrated_rows(tmp_pa
                     )
         async with store.transaction() as db:
             await db.run_sync(upgrade)
+            with pytest.raises(RuntimeError, match="nonempty schema without the v2 guard"):
+                await ensure_chat_history(db)
+        from conftest import migrate
+
+        with pytest.raises(sa.exc.DBAPIError, match="fresh database"):
+            async with store.transaction() as db:
+                await db.run_sync(migrate)
     finally:
         await store.close()
 
     api = create_app(settings)
-    with pytest.raises(RuntimeError, match="nonempty schema without the v2 guard"):
+    with pytest.raises(RuntimeError, match="version mismatch"):
         async with api.router.lifespan_context(api):
             pytest.fail("Legacy schema unexpectedly started")
     store = Store(settings.database_url, settings.database_schema)

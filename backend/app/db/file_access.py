@@ -2,7 +2,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
 
 from app.auth import active_member
-from app.db.schema import file_read_grants, files, run_files, steps
+from app.db.schema import file_objects, file_read_grants, files, run_files, steps
 
 PDF_TYPE = "application/pdf"
 MARKDOWN_TYPE = "text/markdown"
@@ -45,6 +45,8 @@ def run_attachment(auth, run_id):
 
 
 def staged_report(auth, run_id, *, check_membership=True):
+    receipt = sa.cast(steps.c.output, JSONB)
+    result = receipt["result"]
     return sa.and_(
         _report_artifact(),
         files.c.state == "staged",
@@ -63,7 +65,13 @@ def staged_report(auth, run_id, *, check_membership=True):
             steps.c.kind == "tool",
             steps.c.tool_name == "create_report",
             steps.c.state == "succeeded",
-            sa.cast(steps.c.output, JSONB)["result"]["file_id"].astext == files.c.id,
+            receipt["name"].astext == "create_report",
+            receipt["tool_call_id"].astext == steps.c.tool_call_id,
+            result["file_id"].astext == files.c.id,
+            result["state"].astext == "staged",
+            result["name"].astext == files.c.name,
+            result["error"].is_(None),
+            result["warning"].is_(None),
         )
         .correlate(files)
         .exists(),
@@ -114,12 +122,23 @@ def file_access_source(auth):
 
 
 def access_evidence(auth, file_id, *, run_id=None, report_attachments=False):
-    query = sa.select(
-        files,
-        readable_file(auth).label("readable"),
-        _grant_query(auth, "member").scalar_subquery().label("member_grant_id"),
-        _grant_query(auth, "tenant").scalar_subquery().label("tenant_grant_id"),
-    ).where(files.c.id == file_id, files.c.tenant_id == auth.tenant_id)
+    query = (
+        sa.select(
+            files,
+            file_objects.c.id.label("object_id"),
+            file_objects.c.storage_key.label("object_key"),
+            file_objects.c.sha256.label("object_sha256"),
+            file_objects.c.size_bytes.label("object_size"),
+            readable_file(auth).label("readable"),
+            _grant_query(auth, "member").scalar_subquery().label("member_grant_id"),
+            _grant_query(auth, "tenant").scalar_subquery().label("tenant_grant_id"),
+        )
+        .outerjoin(
+            file_objects,
+            sa.and_(file_objects.c.file_id == files.c.id, file_objects.c.state == "active"),
+        )
+        .where(files.c.id == file_id, files.c.tenant_id == auth.tenant_id)
+    )
     if run_id is not None:
         query = query.add_columns(
             run_attachment(auth, run_id).label("attached"),

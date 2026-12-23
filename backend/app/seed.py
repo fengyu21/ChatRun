@@ -46,7 +46,7 @@ async def seed_identities(store: Store, identities=None):
 
 async def main():
     settings = Settings.from_env()
-    store = Store(settings.database_url, settings.database_schema)
+    store = Store(settings.database_url, settings.database_schema, execution_settings=settings)
     try:
         await store.check_schema()
         await seed_identities(store)

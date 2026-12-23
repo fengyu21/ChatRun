@@ -1,8 +1,10 @@
 import asyncio
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
+from app.agent.visible_output import VisibleOutput
 from app.config import Settings
 from app.contracts import ModelResponse, ToolCall
 from app.db.execution import RunExecution
@@ -14,7 +16,8 @@ from app.db.run_lease import (
     RunLease,
 )
 from app.db.schema import runs
-from app.workspace.storage import Workspace
+from app.worker import Worker
+from app.workspace.reports import Reports
 from conftest import (
     FakeWebSearch,
     StubModel,
@@ -25,6 +28,47 @@ from conftest import (
     wait_run,
 )
 from test_r02_chat_history import inspect_message, receipt, transcript
+
+
+@pytest.mark.parametrize("cause", ["deadline", "handoff", "unrelated"])
+async def test_pending_rollback_during_agent_exit(tmp_path, cause):
+    started = asyncio.Event()
+    checks, failures = [], []
+
+    async def execute(*args):
+        started.set()
+        if cause != "unrelated":
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                raise sa.exc.PendingRollbackError("interrupted rollback") from None
+        raise sa.exc.PendingRollbackError("ordinary failure")
+
+    async def remaining(lease):
+        checks.append(lease)
+        if len(checks) > 1:
+            raise RunDeadlineExceeded(lease.run_id)
+        return 0.01 if cause == "deadline" else 60
+
+    async def fail(lease, error):
+        failures.append(error.code)
+
+    store = SimpleNamespace(execution_time_left=remaining, fail_run=fail)
+    worker = Worker(store, SimpleNamespace(execute=execute), Settings(file_root=tmp_path))
+    lease = RunLease("run", worker.id, 1)
+    task = asyncio.create_task(
+        worker._run_agent({"execution_deadline": True}, lease, asyncio.Event(), VisibleOutput())
+    )
+    await started.wait()
+    if cause == "handoff":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not failures
+    else:
+        await task
+        assert failures == ["execution_timeout" if cause == "deadline" else "internal_error"]
+    assert checks == [lease] * (2 if cause == "deadline" else 1)
 
 
 @pytest.mark.parametrize("early_alarm", [False, True])
@@ -219,14 +263,14 @@ async def test_changing_search_queries_end_at_whole_run_deadline(tmp_path):
 
 async def test_timeout_during_unacknowledged_report_does_not_transfer(tmp_path, monkeypatch):
     staged = asyncio.Event()
-    write_report = Workspace.stage_report
+    write_report = Reports.stage_report
 
     async def lose_result(workspace, context, name, body):
         await write_report(workspace, context, name, body)
         staged.set()
         await asyncio.Future()
 
-    monkeypatch.setattr(Workspace, "stage_report", lose_result)
+    monkeypatch.setattr(Reports, "stage_report", lose_result)
 
     class ReportModel(StubModel):
         async def complete(self, context):

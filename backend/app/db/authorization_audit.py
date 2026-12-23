@@ -1,8 +1,11 @@
 import logging
 import re
+from collections.abc import Mapping
+from typing import Any
 from uuid import uuid4
 
 import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.db.schema import authorization_audit
 
@@ -62,3 +65,54 @@ def log_access_write_error(event, exc):
         event.get("step_id"),
         type(exc).__name__,
     )
+
+
+async def audit_document_result(
+    db: AsyncConnection,
+    step: Mapping[str, Any],
+    effect: Mapping[str, Any],
+    result: Mapping[str, Any],
+) -> None:
+    warnings = result.get("warnings", [])
+    reason = next(
+        (
+            warning
+            for warning in warnings
+            if warning
+            in {
+                "file_not_available_to_this_run",
+                "unsupported_document_type",
+            }
+        ),
+        None,
+    )
+    if reason is None or not result.get("file_id"):
+        return
+    event = dict(
+        action="document_unreadable",
+        resource_type="file",
+        resource_id=file_audit_id(result["file_id"]),
+        result="returned",
+        reason=reason,
+        run_id=effect["run_id"],
+        step_id=effect["step_id"],
+        attempt=step["attempt"],
+        event_seq=effect["seq"],
+    )
+    try:
+        async with db.begin_nested():
+            audit = authorization_audit.c
+            decision = await db.scalar(
+                sa.select(audit.id).where(
+                    audit.run_id == event["run_id"],
+                    audit.step_id == event["step_id"],
+                    audit.attempt == event["attempt"],
+                    audit.action == "document_read",
+                    audit.resource_id == event["resource_id"],
+                    audit.result == "denied",
+                )
+            )
+            await write_event(db, step, **event, decision_id=decision)
+    except WRITE_ERRORS as exc:
+        # 拒绝结果照常保存。审计故障只在内部记录。
+        log_access_write_error(event, exc)

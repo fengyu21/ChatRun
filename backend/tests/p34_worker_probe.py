@@ -6,7 +6,7 @@ import asyncpg
 from app.agent.web_search import TavilyWebSearch
 from app.db.store import Store
 from app.worker import Worker, main
-from app.workspace.storage import Workspace
+from app.workspace.reports import Reports
 from p32_worker_probe import barrier, cleanup_barrier, mark
 
 MODE = os.environ["P32_PROBE_MODE"]
@@ -34,11 +34,11 @@ def hold_reconnect():
 
 
 def publish_window():
-    move = Workspace.move_into_place
+    publish = Reports.publish_locked
     succeed = Store.succeed_run
 
-    async def move_then_hold(self, row):
-        await move(self, row)
+    async def publish_then_hold(self, db, row):
+        await publish(self, db, row)
         if row["kind"] == "artifact":
             mark("p34-publish", row["id"])
             await barrier("p34-publish-release")
@@ -54,7 +54,7 @@ def publish_window():
         ignore_notifications()
         Store.succeed_run = hold_before_success
     else:
-        Workspace.move_into_place = move_then_hold
+        Reports.publish_locked = publish_then_hold
 
 
 if __name__ == "__main__":
