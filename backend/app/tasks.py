@@ -116,6 +116,8 @@ class TaskService:
             await self.store._active_membership(db, auth, lock=True)
             task = await self._task(db, auth, task_id)
             await self.store._conversation(db, auth, task["conversation_id"], lock=True)
+            # 计划删除同样先拿会话锁，拿到锁后重读，避免用已删除的任务继续写入。
+            task = await self._task(db, auth, task_id)
             changes = body.model_dump(exclude_unset=True)
             if "attachment_ids" in changes:
                 ids = changes["attachment_ids"] = sorted(set(changes["attachment_ids"]))
@@ -149,6 +151,9 @@ class TaskService:
         digest = fingerprint({"source_id": source_id})
         async with self.store.transaction() as db:
             await self.store._active_membership(db, auth, lock=True)
+            await self.store.advisory_lock(
+                db, f"task_run:{auth.tenant_id}:{auth.user_id}:{operation}:{key}"
+            )
             previous = (
                 (
                     await db.execute(
@@ -191,6 +196,8 @@ class TaskService:
     async def _run_now(self, db, auth, task_id, digest):
         task = await self._task(db, auth, task_id)
         await self.store._conversation(db, auth, task["conversation_id"], lock=True)
+        # 计划删除并发提交时，锁内重读确认任务仍然存在。
+        task = await self._task(db, auth, task_id)
         ids = await self.schedules.attachment_ids(db, task)
         await self.validate_attachments(db, auth, ids)
         return await self.queue_task(db, task, ids, digest)

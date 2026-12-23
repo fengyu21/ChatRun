@@ -231,7 +231,7 @@ const report = {
 };
 
 // 推送同一条回复的草稿和终态，复用生产消息视图。
-const { createChatView } = await import("./js/ui/chat-view.js");
+const { createChatView } = await import("./js/ui/chat-view.js?v=17");
 const markdownRoot = document.createElement("div");
 const markdownView = createChatView({ root: markdownRoot });
 const longCode = "const value = 42; // " + "code".repeat(56);

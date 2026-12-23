@@ -9,7 +9,7 @@
  */
 
 import { formatTime, shortId } from "./format.js?v=5";
-import { moreMenu } from "./panel.js?v=2";
+import { moreMenu } from "./panel.js?v=3";
 
 export function createSidebar({ root, onOpen, onDelete }) {
   let signature = null;

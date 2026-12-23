@@ -1,7 +1,7 @@
 import { MAX_ATTACHMENTS, newOperationKey } from "../files.js";
-import { isTerminal, PHASE_LABELS } from "../runs.js?v=11";
+import { isTerminal, PHASE_LABELS } from "../runs.js?v=15";
 import { formatScheduledTime } from "./format.js?v=5";
-import { button, element, setStatus } from "./panel.js?v=2";
+import { button, element, setStatus } from "./panel.js?v=3";
 import { createTaskProposal, renderAttachmentChoices, taskError } from "./task-proposal.js?v=5";
 
 const WEEKDAYS = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];

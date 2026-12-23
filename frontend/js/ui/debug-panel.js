@@ -9,9 +9,9 @@
  * identical markup still resets its scroll position and flashes.
  */
 
-import { describeRunError, eventSummary, phaseLabel, PHASE_LABELS } from "../runs.js?v=12";
+import { describeRunError, eventSummary, phaseLabel, PHASE_LABELS } from "../runs.js?v=15";
 import { formatTime, shortId } from "./format.js?v=5";
-import { button, element } from "./panel.js";
+import { button, element } from "./panel.js?v=3";
 
 const TEMPLATE = `
 <section class="debug__section">

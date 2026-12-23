@@ -1,4 +1,4 @@
-import { button, element, setStatus } from "./panel.js";
+import { button, element, setStatus } from "./panel.js?v=3";
 
 export function createPdfSharing(api) {
   const byId = (id) => document.getElementById(id);

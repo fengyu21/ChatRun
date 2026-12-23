@@ -117,8 +117,9 @@ def create_app(
                     open_redis_streams(settings, listen=True, on_reconnect=access.recheck)
                 )
                 await accounts.start()
-                stack.push_async_callback(service.stop)
-                await service.start()
+                if settings.enable_scheduler:
+                    stack.push_async_callback(service.stop)
+                    await service.start()
                 if embedded_worker:
                     # 集成测试共享 Store，以便注入受控的模型和数据库故障。
                     from app.worker import running_worker
@@ -452,7 +453,7 @@ def create_app(
     async def get_run_trace(run_id: str, auth: Auth):
         return await run_trace(api.state.store, auth, run_id)
 
-    @api.get("/runs/{run_id}/events")
+    @api.get("/runs/{run_id}/events", deprecated=True)
     async def get_events(
         run_id: str,
         auth: Auth,

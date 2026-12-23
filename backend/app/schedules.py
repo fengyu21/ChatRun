@@ -119,6 +119,9 @@ class ScheduleStore:
         fingerprint = hashlib.sha256(encode(request).encode()).hexdigest()
         async with self.store.transaction() as db:
             await self.store._active_membership(db, auth, lock=True)
+            await self.store.advisory_lock(
+                db, f"schedule_create:{auth.tenant_id}:{auth.user_id}:{key}"
+            )
             await self.store._conversation(db, auth, body.conversation_id, lock=True)
             retired = await db.scalar(
                 sa.select(deleted_schedule_keys.c.request_key).where(

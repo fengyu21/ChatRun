@@ -349,8 +349,6 @@ class Accounts:
                 raise TenantChanged()
             revision = row["tenant_revision"] + (row["tenant_id"] != tenant_id)
             auth, view = await self._view(db, row, tenant_id, digest, revision)
-            if row["tenant_id"] not in auth.membership:
-                raise AuthenticationError()
             if tenant_id not in auth.membership:
                 raise AccountError(403, "No active membership in the selected tenant")
             renewed = await db.scalar(

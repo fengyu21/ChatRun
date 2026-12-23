@@ -33,6 +33,7 @@ class Settings:
     event_poll_interval: float = 0.05
     heartbeat_interval: float = 10.0
     repair_interval: float = 1.0
+    enable_scheduler: bool = True
     schedule_scan_interval: float = 2.0
     shutdown_timeout: float = 10.0
     lease_seconds: float = 30.0
@@ -230,6 +231,9 @@ class Settings:
         memory = os.getenv("P45_MEMORY_ENABLED", str(int(cls.memory_enabled)))
         if memory not in {"0", "1"}:
             raise ValueError("P45_MEMORY_ENABLED must be 0 or 1")
+        scheduler = os.getenv("P1_ENABLE_SCHEDULER", str(int(cls.enable_scheduler)))
+        if scheduler not in {"0", "1"}:
+            raise ValueError("P1_ENABLE_SCHEDULER must be 0 or 1")
         required = [
             os.getenv("P1_S3_" + name, "")
             for name in ("ENDPOINT", "BUCKET", "PREFIX", "ACCESS_KEY", "SECRET_KEY")
@@ -294,6 +298,7 @@ class Settings:
             pdf_timeout=float(os.getenv("P1_PDF_TIMEOUT", str(cls.pdf_timeout))),
             pdf_memory_mb=int(os.getenv("P1_PDF_MEMORY_MB", str(cls.pdf_memory_mb))),
             memory_enabled=memory == "1",
+            enable_scheduler=scheduler == "1",
             redis_url=os.getenv("P04_REDIS_URL", "redis://127.0.0.1:6379/0"),
             redis_prefix=os.getenv("P04_REDIS_PREFIX", cls.redis_prefix),
             redis_timeout=float(os.getenv("P04_REDIS_TIMEOUT", str(cls.redis_timeout))),

@@ -3,6 +3,8 @@ import logging
 from contextlib import suppress
 from datetime import datetime
 
+import sqlalchemy as sa
+
 from app.config import Settings
 from app.db.store import Store
 from app.schedules import ScheduleStore, utc_now
@@ -11,6 +13,7 @@ from app.tasks import TaskService
 
 logger = logging.getLogger(__name__)
 SCHEDULE_SCAN_BATCH_SIZE = 32
+SCHEDULER_LOCK_PREFIX = "chatrun:schedule_scan:"
 
 
 class RunService:
@@ -50,9 +53,19 @@ class RunService:
         self.scheduler = asyncio.create_task(self._schedule(), name="schedule-scan")
 
     async def _schedule(self) -> None:
+        key = SCHEDULER_LOCK_PREFIX + self.settings.database_schema
         while True:
             try:
-                await self.scan_due()
+                # 扫描互斥：同一时刻只有一个 API 或独立调度进程执行到期扫描；
+                # 不保证每个扫描周期恰好扫一次，事务结束或持有者退出时锁自动释放。
+                async with self.store.engine.begin() as db:
+                    acquired = await db.scalar(
+                        sa.select(sa.func.pg_try_advisory_xact_lock(sa.func.hashtext(key)))
+                    )
+                    if acquired:
+                        await self.scan_due()
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 logger.exception("Schedule scan failed")
             await asyncio.sleep(self.settings.schedule_scan_interval)

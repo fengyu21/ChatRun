@@ -1,7 +1,7 @@
 import { MAX_ATTACHMENTS } from "../files.js";
 import { formatScheduledTime } from "./format.js?v=5";
-import { element, setStatus } from "./panel.js?v=2";
-import { populateTimeZones } from "./schedules.js?v=6";
+import { element, setStatus } from "./panel.js?v=3";
+import { populateTimeZones } from "./schedules.js?v=10";
 
 export function taskError(error) {
   return ({

@@ -1,6 +1,6 @@
 import { MAX_ATTACHMENTS, newOperationKey } from "../files.js";
 import { shortId } from "./format.js?v=5";
-import { element, setStatus } from "./panel.js?v=2";
+import { element, setStatus } from "./panel.js?v=3";
 
 const COMMON_TIME_ZONES = new Map([
   ["Asia/Shanghai", "北京时间（上海）"],

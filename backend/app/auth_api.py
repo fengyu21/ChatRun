@@ -18,6 +18,11 @@ SESSION_COOKIE = re.compile(rf"{COOKIE}(?:_[0-9a-f]{{32}})?")
 EXPECTED_TENANT = "X-Expected-Tenant"
 EXPECTED_USER = "X-Expected-User"
 WRITE_METHODS = {"POST", "PATCH", "PUT", "DELETE"}
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+    "X-Frame-Options": "DENY",
+}
 
 
 def _is_auth_path(scope):
@@ -38,17 +43,24 @@ class BrowserOrigin:
                 return await JSONResponse(
                     status_code=403,
                     content={"detail": "Origin is not allowed"},
-                    headers={"Cache-Control": "no-store"},
+                    headers={"Cache-Control": "no-store", **SECURITY_HEADERS},
                 )(scope, receive, send)
-        if not _is_auth_path(scope):
-            return await self.app(scope, receive, send)
 
-        async def no_cache(message):
+        auth_path = _is_auth_path(scope)
+
+        async def response_headers(message):
             if message["type"] == "http.response.start":
-                MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+                headers = MutableHeaders(scope=message)
+                if auth_path:
+                    headers["Cache-Control"] = "no-store"
+                elif "cache-control" not in headers:
+                    headers["Cache-Control"] = "private, no-store"
+                for name, value in SECURITY_HEADERS.items():
+                    if name not in headers:
+                        headers[name] = value
             await send(message)
 
-        return await self.app(scope, receive, no_cache)
+        return await self.app(scope, receive, response_headers)
 
 
 class Credentials(StrictModel):

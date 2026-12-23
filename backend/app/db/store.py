@@ -243,6 +243,13 @@ class Store:
         return resolved
 
     @staticmethod
+    async def advisory_lock(db, key):
+        # 同一幂等键的并发提交串行化；与成员/会话锁保持先 advisory 后会话的顺序。
+        await db.execute(
+            sa.select(sa.func.pg_advisory_xact_lock(sa.func.hashtext(key)))
+        )
+
+    @staticmethod
     async def _active_membership(db, auth, *, lock=False):
         auth.require_membership()
         if lock and auth.login_digest is not None:
@@ -253,7 +260,7 @@ class Store:
                         login_sessions.c.tenant_revision,
                     )
                     .where(login_sessions.c.token_digest == auth.login_digest, live_login())
-                    .with_for_update()
+                    .with_for_update(read=True)
                 )
             ).one_or_none()
             if session is None:
@@ -265,7 +272,8 @@ class Store:
             memberships.c.user_id == auth.user_id,
         )
         if lock:
-            query = query.with_for_update()
+            # FOR SHARE 仍与成员停用/会话吊销互斥，但不阻塞同用户的并发业务写。
+            query = query.with_for_update(read=True)
         if await db.scalar(query) != "active":
             raise AuthenticationError("Identity does not have an active membership")
 

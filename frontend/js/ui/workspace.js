@@ -1,6 +1,6 @@
 import { MAX_ATTACHMENTS, MAX_PDF_BYTES, formatSize, newOperationKey, pdfDigest } from "../files.js";
 import { renderMarkdown } from "./markdown.js";
-import { button, element, setStatus } from "./panel.js";
+import { button, element, setStatus } from "./panel.js?v=3";
 import { createPdfSharing } from "./pdf-sharing.js";
 
 const UPLOAD_ERRORS = {
