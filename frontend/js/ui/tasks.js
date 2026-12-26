@@ -2,13 +2,13 @@ import { MAX_ATTACHMENTS, newOperationKey } from "../files.js";
 import { isTerminal, PHASE_LABELS } from "../runs.js?v=15";
 import { formatScheduledTime } from "./format.js?v=5";
 import { button, element, setStatus } from "./panel.js?v=3";
-import { createTaskProposal, renderAttachmentChoices, taskError } from "./task-proposal.js?v=5";
+import { createTaskProposal, renderAttachmentChoices, taskError } from "./task-proposal.js?v=6";
 
 const WEEKDAYS = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 const DISABLED_REASONS = {
   membership_inactive: "成员资格已失效",
-  resource_unavailable: "会话或附件已不可用",
-  unsupported_attachment: "任务附件仅支持 PDF",
+  resource_unavailable: "会话已不可用",
+  unsupported_attachment: "任务附件仅支持可读的 PDF 或本人已发布的 Markdown 报告",
 };
 
 export function proposalLabel(proposal) {
@@ -56,7 +56,7 @@ export function createTasks({
   let busy = false;
   let historyTimer = null;
   let stopping = null;
-  let attachmentsReady = false;
+  let attachmentChoices = null;
 
   const proposal = createTaskProposal({
     api, onOpenConversation,
@@ -337,7 +337,7 @@ export function createTasks({
     busy = false;
     stopping = null;
     clearTimeout(historyTimer);
-    attachmentsReady = false;
+    attachmentChoices = null;
     detailTask = null;
     detailContent.hidden = true;
     id("task-detail-title").textContent = "任务详情";
@@ -359,13 +359,17 @@ export function createTasks({
       setStatus(detailStatus);
       const choices = await api.listFiles();
       if (!valid()) return;
-      const byId = new Map(choices.map((file) => [file.id, file]));
-      const selected = task.attachment_ids.map((id) => byId.get(id) ?? { id });
-      renderAttachmentChoices(id("task-detail-files"), choices, selected, "无可选附件");
-      attachmentsReady = true;
+      attachmentChoices = choices;
+      renderTaskAttachments();
     } catch (error) {
       if (valid()) setStatus(detailStatus, taskError(error), true);
     }
+  }
+
+  function renderTaskAttachments() {
+    const byId = new Map(attachmentChoices.map((file) => [file.id, file]));
+    const selected = detailTask.attachment_ids.map((id) => byId.get(id) ?? { id });
+    renderAttachmentChoices(id("task-detail-files"), attachmentChoices, selected, "无可选附件");
   }
 
   async function saveTask() {
@@ -378,7 +382,7 @@ export function createTasks({
     if (instruction !== detailTask.instruction) body.instruction = instruction;
     const attachments = new FormData(detailForm).getAll("attachment").sort();
     if (attachments.length > MAX_ATTACHMENTS) return setStatus(detailStatus, `最多选择 ${MAX_ATTACHMENTS} 份附件。`, true);
-    if (attachmentsReady && JSON.stringify(attachments) !== JSON.stringify(detailTask.attachment_ids)) {
+    if (attachmentChoices && JSON.stringify(attachments) !== JSON.stringify(detailTask.attachment_ids)) {
       body.attachment_ids = attachments;
     }
     if (!Object.keys(body).length) return setStatus(detailStatus, "没有要保存的修改。");
@@ -394,6 +398,7 @@ export function createTasks({
       onTaskEdited();
       if (token !== detailVersion || !detail.open) return;
       detailTask = { ...detailTask, ...task };
+      if (body.attachment_ids) renderTaskAttachments();
       id("task-detail-title").textContent = task.title;
       detailForm.elements.title.value = task.title;
       renderSchedule();

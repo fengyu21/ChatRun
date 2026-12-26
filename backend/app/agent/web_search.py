@@ -4,7 +4,7 @@ from typing import Protocol
 import httpx
 from pydantic import Field, ValidationError, field_validator
 
-from app.agent.model_wire import INPUT_METER_VERSION, tool_message_bytes
+from app.agent.model_wire import SUPPORTED_METER_VERSIONS, estimate_tool_message_tokens
 from app.agent.retry import retry_after
 from app.agent.tools import ToolDefinition, ToolRegistry, serialized_result_chars
 from app.contracts import StrictModel, ToolResult, failure
@@ -185,12 +185,14 @@ def register_web_search(registry: ToolRegistry, search: WebSearchClient | None) 
         def fits(candidate):
             if _result_chars(candidate) > registry.max_result_chars:
                 return False
-            if context.input_meter_version != INPUT_METER_VERSION:
+            if context.input_meter_version not in SUPPORTED_METER_VERSIONS:
                 return True
             envelope = ToolResult(
                 tool_call_id=context.tool_call_id, name="web_search", result=candidate.model_dump()
             )
-            return tool_message_bytes(envelope) <= context.result_budget
+            return estimate_tool_message_tokens(envelope, scale=context.calibration_scale) <= (
+                context.result_budget
+            )
 
         return _fit_result(result, fits)
 

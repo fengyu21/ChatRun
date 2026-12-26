@@ -12,18 +12,8 @@ def shareable_pdf():
     return sa.and_(files.c.kind == "upload", files.c.media_type == PDF_TYPE)
 
 
-def attachable_document(*, reports=True):
-    if not reports:
-        return shareable_pdf()
+def attachable_document():
     return sa.or_(shareable_pdf(), _report_artifact())
-
-
-def allows_report_attachments(run):
-    # 旧版计划的 Run 快照没有新版任务的 title。
-    snapshot = run["task_snapshot"]
-    return run["trigger"] == "message" or (
-        run["trigger"] == "schedule" and snapshot is not None and "title" not in snapshot
-    )
 
 
 def _report_artifact():
@@ -121,7 +111,7 @@ def file_access_source(auth):
     ).label("access")
 
 
-def access_evidence(auth, file_id, *, run_id=None, report_attachments=False):
+def access_evidence(auth, file_id, *, run_id=None):
     query = (
         sa.select(
             files,
@@ -142,7 +132,7 @@ def access_evidence(auth, file_id, *, run_id=None, report_attachments=False):
     if run_id is not None:
         query = query.add_columns(
             run_attachment(auth, run_id).label("attached"),
-            attachable_document(reports=report_attachments).label("supported_document"),
+            attachable_document().label("supported_document"),
             staged_report(auth, run_id).label("staged_report"),
         )
     return query

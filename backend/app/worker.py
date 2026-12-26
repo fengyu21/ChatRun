@@ -25,10 +25,11 @@ from app.db.run_lease import (
 )
 from app.db.store import Store
 from app.memory import register_memory
-from app.redis_streams import REDIS_ERRORS, open_redis_streams
-from app.run_publisher import PublishLease, RunPublisher, active_publisher
 from app.service import RunService
-from app.stream_protocol import WorkerEvent
+from app.streaming.redis_streams import REDIS_ERRORS, open_redis_streams
+from app.streaming.run_publisher import PublishLease, RunPublisher, active_publisher
+from app.streaming.stream_hooks import attach_stream_hook
+from app.streaming.stream_protocol import WorkerEvent
 from app.task_proposals import register_create_task
 from app.workspace import pdf_cache
 from app.workspace.cache_dirs import CacheDirectories
@@ -448,6 +449,7 @@ class Worker:
 
 @asynccontextmanager
 async def running_worker(store, settings, *, model=None, search=None, tools=None):
+    attach_stream_hook(store)
     owned_model = OpenAIChatModel(settings) if model is None else None
     try:
         if tools is None:
@@ -499,6 +501,7 @@ async def serve():
         ):
             store.workspace = workspace
             store.streams = streams
+            attach_stream_hook(store)
             async with running_worker(store, settings) as worker:
                 listener = asyncio.create_task(stopping.wait())
                 try:

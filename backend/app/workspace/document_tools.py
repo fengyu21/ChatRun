@@ -4,9 +4,9 @@ from pydantic import Field, RootModel, field_validator
 
 from app.agent.context_budget import max_fitting
 from app.agent.model_wire import (
-    INPUT_METER_VERSION,
+    SUPPORTED_METER_VERSIONS,
     TOOL_MESSAGE_FRAMING,
-    tool_message_bytes,
+    estimate_tool_message_tokens,
     tool_message_size,
 )
 from app.agent.tools import ToolDefinition, ToolRegistry
@@ -96,9 +96,12 @@ def _fits_markdown(context, result):
     envelope = ToolResult(
         tool_call_id=context.tool_call_id, name="read_document", result=result.model_dump()
     )
-    if context.input_meter_version != INPUT_METER_VERSION:
-        return tool_message_bytes(envelope) <= min(context.result_budget, READ_RESULT_LIMIT)
-    size = tool_message_size(envelope)
+    scale = context.calibration_scale
+    if context.input_meter_version not in SUPPORTED_METER_VERSIONS:
+        return estimate_tool_message_tokens(envelope, scale=scale) <= min(
+            context.result_budget, READ_RESULT_LIMIT
+        )
+    size = tool_message_size(envelope, scale=scale)
     return size.estimated_tokens <= context.result_budget and size.wire_bytes <= (
         context.result_wire_limit or READ_WIRE_LIMIT
     )
@@ -182,14 +185,21 @@ def register_document_tools(registry: ToolRegistry, workspace: Workspace):
             result=empty_result.model_dump(),
         )
         # 为页码和分页提示预留空间，页内容按工具消息二次 JSON 转义计价。
-        budget = (context.result_budget - tool_message_bytes(envelope) - 64) // 2
+        scale = context.calibration_scale
+        empty_size = tool_message_size(envelope, scale=scale)
+        token_budget = (
+            int((context.result_budget - empty_size.estimated_tokens - 64) / max(scale, 1.0)) // 2
+        )
+        wire_limit = context.result_wire_limit or READ_WIRE_LIMIT
+        wire_budget = (wire_limit - empty_size.wire_bytes - 64) // 2
+        budget = min(token_budget, wire_budget, 30_000)
         if budget <= PAGE_RESERVE_BYTES:
             return ReadResult(
                 file_id=file_id, warnings=["context_budget_exhausted"], next_page=start
             )
         try:
             async with workspace.pdf.tool_copy(row, context.require_lease()) as path:
-                result = await workspace.pdf.parse(path, start, min(end, 2000), min(budget, 30_000))
+                result = await workspace.pdf.parse(path, start, min(end, 2000), budget)
         except FileError as exc:
             if exc.code in {"pdf_timeout", "file_storage_unavailable"}:
                 raise failure(
@@ -215,6 +225,10 @@ def register_document_tools(registry: ToolRegistry, workspace: Workspace):
                 context, name, arguments.markdown.encode("utf-8")
             )
         except FileError as exc:
+            if exc.code in ("report_storage_rejected", "report_integrity_failed"):
+                raise failure(
+                    "upstream_permanent", exc.code, str(exc), "runtime", tool_result=True
+                ) from exc
             if exc.status >= 500 and exc.code == "report_storage_unavailable":
                 raise failure(
                     "upstream_transient",

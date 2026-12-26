@@ -14,7 +14,7 @@ from conftest import (
     chat_chunk,
     conversation,
     headers,
-    parse_sse,
+    persisted_events,
     running_app,
     sse_response,
     submit,
@@ -141,7 +141,7 @@ async def test_new_tool_runs_without_modifying_agent_loop_and_preamble_is_saved(
         assert steps[1]["tool_name"] == "echo" and steps[1]["tool_call_id"] == "echo-call"
         assert contexts[0].tenant_id == "tenant-a" and contexts[0].user_id == "user-a"
         assert contexts[0].run_id == run_id and contexts[0].step_id == steps[1]["id"]
-        events = parse_sse((await client.get(f"/runs/{run_id}/events", headers=headers())).text)
+        events = await persisted_events(api.state.store, run_id)
         messages = (await client.get(f"/conversations/{conv}/messages", headers=headers())).json()[
             "messages"
         ]

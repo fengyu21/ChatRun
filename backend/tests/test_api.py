@@ -3,7 +3,7 @@ import asyncio
 import pytest
 import sqlalchemy as sa
 from app.auth import AuthContext, FakeIdentity
-from app.db.schema import messages, runs
+from app.db.schema import messages, run_events, runs
 from conftest import (
     TEST_ORIGIN,
     auth,
@@ -12,14 +12,15 @@ from conftest import (
     headers,
     message_run_id,
     open_store,
-    parse_sse,
+    persisted_events,
     post_message,
     queue_chat,
     running_app,
     submit,
+    wait_persisted_event,
     wait_run,
 )
-from test_p1_schedules import create
+from test_schedules import create
 
 
 async def test_successful_chat_trace_and_saved_message(harness):
@@ -48,9 +49,7 @@ async def test_successful_chat_trace_and_saved_message(harness):
     messages = response.json()["messages"]
     assert [m["role"] for m in messages] == ["user", "assistant"]
     assert all(m["run_id"] == run_id and m["tenant_id"] == "tenant-a" for m in messages)
-    sse = await client.get(f"/runs/{run_id}/events", headers=headers())
-    assert sse.headers["content-type"].startswith("text/event-stream")
-    events = parse_sse(sse.text)
+    events = await persisted_events(api.state.store, run_id)
     assert events[0]["type"] == "run.created"
     assert events[-1]["type"] == "run.finished"
     seqs = [e["seq"] for e in events]
@@ -61,6 +60,9 @@ async def test_successful_chat_trace_and_saved_message(harness):
     }
     assert not any(event["type"] == "message.delta" for event in events)
     assert events[-1]["data"]["message_id"] == messages[1]["id"]
+    trace = await client.get(f"/runs/{run_id}/trace", headers=headers())
+    assert trace.status_code == 200
+    assert trace.json()["events"][-1]["type"] == "run.finished"
     assert messages[1]["content"].strip()
 
 
@@ -100,15 +102,20 @@ async def test_two_tenants_cannot_read_or_write_each_others_resources(harness):
         for path in [
             f"/conversations/{foreign_conv}",
             f"/conversations/{foreign_conv}/messages",
+            f"/conversations/{foreign_conv}/stream?stream_version=2",
             f"/runs/{foreign_run}",
-            f"/runs/{foreign_run}/events?after=0",
+            f"/runs/{foreign_run}/trace",
         ]:
             response = await client.get(path, headers=headers(user))
             assert response.status_code == 404
         assert (await submit(client, foreign_conv, user=user)).status_code == 404
-    own_a = await client.get(f"/runs/{run_a}/events", headers=headers())
-    own_b = await client.get(f"/runs/{run_b}/events", headers=headers("user-b"))
+    own_a = await client.get(f"/runs/{run_a}/trace", headers=headers())
+    own_b = await client.get(f"/runs/{run_b}/trace", headers=headers("user-b"))
+    assert own_a.status_code == own_b.status_code == 200
     assert "tenant-b-private" not in own_a.text and "tenant-a-private" not in own_b.text
+    events_a = await persisted_events(api.state.store, run_a)
+    events_b = await persisted_events(api.state.store, run_b, actor=auth("user-b"))
+    assert "tenant-b-private" not in str(events_a) and "tenant-a-private" not in str(events_b)
     assert len(await api.state.store.list_messages(auth(), conv_a)) == 2
 
 
@@ -125,8 +132,9 @@ async def test_owner_isolation_within_same_tenant(tmp_path):
         for path in [
             f"/conversations/{conv}",
             f"/conversations/{conv}/messages",
+            f"/conversations/{conv}/stream?stream_version=2",
             f"/runs/{run_id}",
-            f"/runs/{run_id}/events",
+            f"/runs/{run_id}/trace",
         ]:
             assert (await client.get(path, headers=headers("other"))).status_code == 404
         assert (await submit(client, conv, user="other")).status_code == 404
@@ -210,47 +218,98 @@ async def test_chat_requires_an_idempotency_key_and_preserves_distinct_inputs(ha
     assert len(search.queries) == 2 and len(await api.state.store.list_messages(auth(), conv)) == 4
 
 
-async def test_event_replay_after_cursor_and_last_event_id(harness):
+async def test_retired_run_events_endpoint_requires_auth_returns_410_and_hides_from_schema(
+    harness,
+):
     _api, client, *_ = harness
     conv = await conversation(client)
     run_id = (await submit(client, conv)).json()["run_id"]
     await wait_run(client, run_id)
-    full = parse_sse((await client.get(f"/runs/{run_id}/events", headers=headers())).text)
-    cursor = full[len(full) // 2]["seq"]
-    expected = [e for e in full if e["seq"] > cursor]
-    tail = await client.get(f"/runs/{run_id}/events?after={cursor}", headers=headers())
-    assert parse_sse(tail.text) == expected
-    tail = await client.get(
-        f"/runs/{run_id}/events", headers={**headers(), "Last-Event-ID": str(cursor)}
+
+    assert (await client.get(f"/runs/{run_id}/events")).status_code == 401
+    assert (await client.get(f"/runs/{run_id}/events", headers=headers("unknown"))).status_code == (
+        401
     )
-    assert parse_sse(tail.text) == expected
-    # Explicit after wins over the header, even if the header is invalid.
-    response = await client.get(
-        f"/runs/{run_id}/events?after=0", headers={**headers(), "Last-Event-ID": "bad"}
-    )
-    assert parse_sse(response.text) == full
-    empty = await client.get(f"/runs/{run_id}/events?after={full[-1]['seq']}", headers=headers())
-    assert empty.text == ""
+
+    for target, user, suffix, extra in [
+        (run_id, "user-a", "", {}),
+        (run_id, "user-b", "", {}),
+        ("missing-run-id", "user-a", "", {}),
+        (run_id, "user-a", "?after=0", {}),
+        (run_id, "user-a", "?after=-1", {}),
+        (run_id, "user-a", "?after=abc", {}),
+        (run_id, "user-a", "?after=999999999999999999999", {}),
+        (run_id, "user-a", "", {"Last-Event-ID": "bad"}),
+        (run_id, "user-a", "", {"Last-Event-ID": "-1"}),
+        (run_id, "user-a", "?after=0", {"Last-Event-ID": "bad"}),
+    ]:
+        response = await client.get(
+            f"/runs/{target}/events{suffix}", headers={**headers(user), **extra}
+        )
+        assert response.status_code == 410
+        assert not response.headers.get("content-type", "").startswith("text/event-stream")
+        detail = response.json()["detail"]
+        assert "/conversations/{id}/stream?stream_version=2" in detail
+        assert "/runs/{id}/trace" in detail
+
+    schema = (await client.get("/openapi.json")).json()
+    assert "/runs/{run_id}/events" not in schema["paths"]
 
 
-@pytest.mark.parametrize(
-    "path_suffix,extra_headers",
-    [
-        ("?after=-1", {}),
-        ("?after=abc", {}),
-        ("?after=999999999999999999999", {}),
-        ("", {"Last-Event-ID": "bad"}),
-        ("", {"Last-Event-ID": "-1"}),
-    ],
-)
-async def test_invalid_sse_cursor_is_rejected(harness, path_suffix, extra_headers):
-    _api, client, *_ = harness
-    conv = await conversation(client)
-    run_id = (await submit(client, conv)).json()["run_id"]
-    response = await client.get(
-        f"/runs/{run_id}/events{path_suffix}", headers={**headers(), **extra_headers}
-    )
-    assert response.status_code == 422
+@pytest.mark.parametrize("total", [0, 100, 101, 250])
+async def test_persisted_events_paginates_without_truncation_gaps_or_duplicates(tmp_path, total):
+    async with running_app(tmp_path / f"pages-{total}", embedded_worker=False) as (api, client):
+        store = api.state.store
+        conv = await conversation(client)
+        run_id = await queue_chat(store, conv, f"paginate-{total}")
+        if total == 0:
+            async with store.transaction() as db:
+                await db.execute(run_events.delete().where(run_events.c.run_id == run_id))
+            assert await persisted_events(store, run_id) == []
+            assert await persisted_events(store, run_id, after=5) == []
+            return
+        async with store.transaction() as db:
+            for index in range(total - 2):
+                await store._event(db, run_id, "step.started", {"kind": "tool", "index": index})
+        await store.cancel_run(auth(), run_id)
+        events = await persisted_events(store, run_id)
+        assert len(events) == total
+        assert [event["seq"] for event in events] == list(range(1, total + 1))
+        assert sum(event["type"] == "run.finished" for event in events) == 1
+        assert events[-1]["type"] == "run.finished"
+        for after in (1, 50, 99, 100, total - 1, total):
+            if after <= total:
+                sliced = await persisted_events(store, run_id, after=after)
+                assert sliced == events[after:]
+                assert [event["seq"] for event in sliced] == list(range(after + 1, total + 1))
+
+
+async def test_wait_persisted_event_handles_empty_pages_and_pagination(tmp_path):
+    async with running_app(tmp_path / "wait-events", embedded_worker=False) as (api, client):
+        store = api.state.store
+        conv = await conversation(client)
+        run_id = await queue_chat(store, conv, "wait-probe")
+
+        async def append_later():
+            await asyncio.sleep(0.05)
+            async with store.transaction() as db:
+                for index in range(105):
+                    await store._event(db, run_id, "step.started", {"index": index})
+                await store._event(db, run_id, "context.stats", {"marker": "target"})
+
+        writer = asyncio.create_task(append_later())
+        try:
+            found = await wait_persisted_event(
+                store,
+                run_id,
+                lambda event: event["type"] == "context.stats",
+                after=1,
+                timeout=5.0,
+                interval=0.01,
+            )
+            assert found["seq"] == 107 and found["data"]["marker"] == "target"
+        finally:
+            await writer
 
 
 @pytest.mark.parametrize("message", ["", "   ", "x" * 4001])
@@ -281,17 +340,21 @@ async def test_client_cannot_set_resource_tenant_or_trigger(harness):
 
 async def test_persistence_and_idempotency_across_restart(tmp_path):
     path = tmp_path / "db"
-    async with running_app(path) as (_api, client):
+    async with running_app(path) as (api, client):
         conv = await conversation(client)
         run_id = (await submit(client, conv, key="durable")).json()["run_id"]
         await wait_run(client, run_id)
-        original = parse_sse((await client.get(f"/runs/{run_id}/events", headers=headers())).text)
+        original = await persisted_events(api.state.store, run_id)
+        original_trace = (await client.get(f"/runs/{run_id}/trace", headers=headers())).json()
     async with running_app(path) as (api, client):
         repeated = await submit(client, conv, key="durable")
         assert repeated.json()["run_id"] == run_id
         assert len(await api.state.store.list_messages(auth(), conv)) == 2
-        replay = parse_sse((await client.get(f"/runs/{run_id}/events", headers=headers())).text)
+        replay = await persisted_events(api.state.store, run_id)
         assert original == replay
+        assert (await client.get(f"/runs/{run_id}/trace", headers=headers())).json() == (
+            original_trace
+        )
 
 
 async def test_queued_run_survives_worker_absence(tmp_path):

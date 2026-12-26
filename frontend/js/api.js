@@ -191,17 +191,6 @@ export function createApi({ baseUrl, getPrincipal = () => null, onIdentityProble
     }),
     cancelRun: (id) => request(`/runs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
     getRunTrace: (id, signal) => request(`/runs/${encodeURIComponent(id)}/trace`, { signal }),
-    /** GET /runs/{id}/events?after={cursor} — returns the raw streaming response. */
-    fetchRunEvents: async (runId, { after = 0, signal } = {}) => {
-      const response = await request(
-        `/runs/${encodeURIComponent(runId)}/events?after=${after}`,
-        { signal, json: false, timeoutMs: 0, headers: { Accept: "text/event-stream" } },
-      );
-      if (!response.body) {
-        throw new ApiError("后端未返回事件流", { status: response.status });
-      }
-      return response;
-    },
     fetchConversationStream: async (id, { signal, degradedRun } = {}) => {
       const query = `?stream_version=2${degradedRun ? `&degraded_run=${encodeURIComponent(degradedRun)}` : ""}`;
       const response = await request(`/conversations/${encodeURIComponent(id)}/stream${query}`, {

@@ -8,7 +8,7 @@ from app.auth import AuthContext
 from app.contracts import StrictModel, failure
 from app.db import file_repository as attachments_db
 from app.db.execution import interrupted
-from app.db.file_access import PDF_TYPE, readable_file
+from app.db.file_access import attachable_document, readable_file
 from app.db.schema import conversations, files, run_files, schedules, steps, task_proposals
 from app.db.store import IdempotencyConflict, iso_utc, new_id, timestamp
 from app.schedules import Instruction, LocalTime, Timezone, Weekday, weekly_occurrence
@@ -176,16 +176,16 @@ class TaskProposalService:
     async def _proposal_details(self, db, auth, row, *, choices=False):
         parameters = row["parameters"]
         ids = parameters["attachment_ids"]
-        query = sa.select(files.c.id, files.c.name, files.c.media_type).where(
-            readable_file(auth), files.c.id.in_(ids)
-        )
+        query = sa.select(
+            files.c.id, files.c.name, attachable_document().label("attachable")
+        ).where(readable_file(auth), files.c.id.in_(ids))
         if row["status"] == "pending" and row["source_run_id"]:
             query = query.join(run_files, run_files.c.file_id == files.c.id).where(
                 self.store._scope(run_files, auth), run_files.c.run_id == row["source_run_id"]
             )
         visible = (await db.execute(query)).all() if ids else []
         names = {item.id: item.name for item in visible}
-        readable = {item.id for item in visible if item.media_type == PDF_TYPE}
+        readable = {item.id for item in visible if item.attachable}
         detail = {
             key: row[key]
             for key in (
@@ -205,9 +205,7 @@ class TaskProposalService:
         if choices and row["status"] == "pending" and row["source_run_id"]:
             authorized = await attachments_db.run_inputs(db, auth, row["source_run_id"])
             detail["available_attachments"] = [
-                {"id": item["id"], "name": item["name"]}
-                for item in authorized
-                if item["media_type"] == PDF_TYPE
+                {"id": item["id"], "name": item["name"]} for item in authorized
             ]
         detail["next_run_at"] = None
         if row["result"]:
@@ -230,7 +228,7 @@ class TaskProposalService:
                 detail["next_run_at"] = iso_utc(upcoming) if upcoming else None
         elif row["status"] == "pending" and parameters["mode"] == "weekly":
             detail["next_run_at"] = iso_utc(
-                weekly_occurrence(parameters["weekly"], self.schedules.clock(), future=True)
+                weekly_occurrence(parameters["weekly"], await self.schedules.now(db), future=True)
             )
         return detail
 
@@ -314,7 +312,7 @@ class TaskProposalService:
                 body.weekly.model_dump(),
                 new_id("internal"),
                 fingerprint(row["parameters"]),
-                self.schedules.clock(),
+                await self.schedules.now(db),
             )
             result["schedule_id"] = plan["id"]
         else:
@@ -360,8 +358,9 @@ def register_create_task(registry, service):
             description=(
                 "Propose a weekly schedule only when the user requests recurring work. "
                 "Complete one-time work such as comparing documents in the current conversation. "
-                "Write self-contained instructions and identify chosen Run PDFs by name "
-                "and ID. Use weekly mode. Ask about missing timing or "
+                "Write self-contained instructions and identify chosen Run documents "
+                "(PDFs or published Markdown reports) by name and ID. Use weekly mode. "
+                "Ask about missing timing or "
                 "IANA timezone and explain unsupported frequencies. Tell the user that the "
                 "draft awaits their confirmation in the UI. Answer ordinary questions in chat."
             ),

@@ -24,6 +24,13 @@ class AuthenticationError(Exception):
     pass
 
 
+class AccountError(Exception):
+    def __init__(self, status, message, *, retry_after=None):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
+
 class TenantChanged(Exception):
     pass
 

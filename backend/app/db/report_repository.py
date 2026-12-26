@@ -200,3 +200,18 @@ async def manifest(db: AsyncConnection, run_id: str, *, lock: bool = False):
     leftovers = [row["id"] for row in rows if expected[row["step_id"]] is None]
     publish = [dict(row) for row in rows if row["id"] not in leftovers]
     return verified, publish, leftovers
+
+
+async def publish_locked(db: AsyncConnection, row: Record) -> None:
+    updated = await db.scalar(
+        files.update()
+        .where(
+            files.c.id == row["id"],
+            files.c.state == "staged",
+            files.c.step_id == row["step_id"],
+        )
+        .values(state="ready")
+        .returning(files.c.id)
+    )
+    if not updated:
+        raise interrupted()

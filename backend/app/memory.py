@@ -6,7 +6,7 @@ import sqlalchemy as sa
 from pydantic import Field, StringConstraints, model_validator
 from sqlalchemy.dialects.postgresql import insert
 
-from app.agent.model_wire import tool_message_bytes
+from app.agent.model_wire import estimate_tool_message_tokens
 from app.agent.tools import ToolDefinition
 from app.auth import AuthContext
 from app.contracts import ContextMessage, ExecutionError, StrictModel, ToolResult
@@ -284,7 +284,10 @@ class MemoryService:
         output = ToolResult(
             tool_call_id=context.tool_call_id, name=MEMORY_TOOL, result=result.model_dump()
         )
-        return tool_message_bytes(output) <= context.result_budget
+        return (
+            estimate_tool_message_tokens(output, scale=context.calibration_scale)
+            <= context.result_budget
+        )
 
     async def _apply(self, db, args, context, auth):
         op = args.operation

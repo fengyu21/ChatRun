@@ -95,7 +95,9 @@ async def test_inactive_membership_cannot_create_or_read_resources(harness):
     for path in [
         f"/conversations/{conv}",
         f"/conversations/{conv}/messages",
+        f"/conversations/{conv}/stream?stream_version=2",
         f"/runs/{run_id}",
+        f"/runs/{run_id}/trace",
         f"/runs/{run_id}/events",
     ]:
         assert (await client.get(path, headers=headers())).status_code == 401

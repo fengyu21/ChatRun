@@ -32,7 +32,19 @@ async def serve() -> None:
     try:
         await store.check_schema()
         await service.start()
-        await stopping.wait()
+        assert service.scheduler is not None
+        listener = asyncio.create_task(stopping.wait(), name="scheduler-stop")
+        try:
+            await asyncio.wait(
+                (service.scheduler, listener), return_when=asyncio.FIRST_COMPLETED
+            )
+            if service.scheduler.done():
+                await service.scheduler
+                if not stopping.is_set():
+                    raise RuntimeError("Schedule scanner loop exited unexpectedly")
+        finally:
+            listener.cancel()
+            await asyncio.gather(listener, return_exceptions=True)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)

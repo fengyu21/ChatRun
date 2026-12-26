@@ -47,8 +47,8 @@ class PdfFiles:
     @asynccontextmanager
     async def local_copy(self, row: Mapping[str, Any]) -> AsyncIterator[Path]:
         self._validate(row)
-        async with self.download_slots, self.temporary_pdf() as path:
-            await self._download(row, path)
+        async with self.temporary_pdf() as path:
+            await self.download(row, path)
             yield path
 
     @asynccontextmanager
@@ -72,8 +72,12 @@ class PdfFiles:
         return expected
 
     async def download(self, row, path):
-        async with self.download_slots:
-            await self._download(row, path)
+        try:
+            async with asyncio.timeout(self.settings.download_timeout):
+                async with self.download_slots:
+                    await self._download(row, path)
+        except TimeoutError:
+            raise unavailable() from None
 
     async def _download(self, row, path):
         expected = self._validate(row)

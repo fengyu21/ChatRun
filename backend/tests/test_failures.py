@@ -9,7 +9,7 @@ from conftest import (
     auth,
     conversation,
     headers,
-    parse_sse,
+    persisted_events,
     running_app,
     submit,
     wait_run,
@@ -70,7 +70,7 @@ async def test_upstream_errors_keep_the_failure_reason_after_allowed_attempts(
         assert repeated.json()["run_id"] == run_id
         assert (await wait_run(client, run_id))["state"] == expected_state
         assert adapter.calls == (3 if retryable else 1)
-        events = parse_sse((await client.get(f"/runs/{run_id}/events", headers=headers())).text)
+        events = await persisted_events(api.state.store, run_id)
         assert events[-1]["data"]["error"] == run["error"]
         started = {e["step_id"] for e in events if e["type"] == "step.started"}
         finished = {e["step_id"] for e in events if e["type"] == "step.finished"}
@@ -132,13 +132,10 @@ async def test_failed_terminal_write_retries_before_releasing_conversation_slot(
             assert history[-1]["input_state"] == "pending"
             assert not next_started.is_set()
             allow_terminal_write.set()
-            reader = client.get(
-                f"/runs/{first}/events?after={events[-1]['seq']}", headers=headers()
-            )
-            recovered = parse_sse((await asyncio.wait_for(reader, timeout=3)).text)
+            assert (await wait_run(client, first))["error"] == error.error.model_dump()
+            recovered = await persisted_events(store, first, after=events[-1]["seq"])
             assert [event["type"] for event in recovered] == ["step.finished", "run.finished"]
             assert recovered[-1]["data"]["error"] == error.error.model_dump()
-            assert (await wait_run(client, first))["error"] == error.error.model_dump()
             assert [step["state"] for step in await store.list_steps(first)] == ["failed"]
             second = recovered[-1]["data"]["followup_run_id"]
             await asyncio.wait_for(next_started.wait(), timeout=3)
@@ -258,13 +255,15 @@ async def test_internal_error_is_sanitized_and_worker_keeps_processing(tmp_path)
                 raise RuntimeError("sensitive-provider-secret")
             return await super().search(query)
 
-    async with running_app(tmp_path / "db", search=OnceBroken()) as (_api, client):
+    async with running_app(tmp_path / "db", search=OnceBroken()) as (api, client):
         conv = await conversation(client)
         first = (await submit(client, conv)).json()["run_id"]
         failed = await wait_run(client, first)
         assert failed["error"]["category"] == "internal"
-        sse = await client.get(f"/runs/{first}/events", headers=headers())
-        assert "sensitive-provider-secret" not in str(failed) + sse.text
+        trace = await client.get(f"/runs/{first}/trace", headers=headers())
+        assert trace.status_code == 200
+        events = await persisted_events(api.state.store, first)
+        assert "sensitive-provider-secret" not in str(failed) + trace.text + str(events)
         second = (await submit(client, conv)).json()["run_id"]
         assert (await wait_run(client, second))["state"] == "succeeded"
 
@@ -377,7 +376,7 @@ async def test_success_finalization_failure_rolls_back_assistant_and_final_state
     assert (
         interrupted["role"] == "assistant" and interrupted["interrupted"] and interrupted["content"]
     )
-    events = parse_sse((await client.get(f"/runs/{run_id}/events", headers=headers())).text)
+    events = await persisted_events(api.state.store, run_id)
     assert not any(e["type"] == "message.delta" for e in events)
     assert events[-1]["data"]["message_id"] == interrupted["id"]
     assert events[-1]["data"]["state"] == "failed"

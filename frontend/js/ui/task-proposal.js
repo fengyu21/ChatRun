@@ -1,23 +1,23 @@
 import { MAX_ATTACHMENTS } from "../files.js";
 import { formatScheduledTime } from "./format.js?v=5";
 import { element, setStatus } from "./panel.js?v=3";
-import { populateTimeZones } from "./schedules.js?v=10";
+import { populateTimeZones } from "./schedules.js?v=11";
+import { isProposalAttachment, isWorkspaceAttachment } from "./task-attachments.js";
 
 export function taskError(error) {
   return ({
     task_proposal_revision: "这份草稿已被修改，请核对当前内容后再确认。",
     task_proposal_resolved: "这份草稿已处理。",
     task_file_unavailable: "选中的附件已失效或当前身份无权使用，请检查附件。",
-    task_attachment_type: "任务附件仅支持 PDF，请移除其他格式的附件。",
+    task_attachment_type: "任务附件仅支持可读的 PDF 或本人已发布的 Markdown 报告，请移除其他附件。",
     task_rerun_unavailable: "只能重跑已结束的任务运行。",
     idempotency_conflict: "该次提交的内容已变化，请重新提交。",
   })[error.code] ?? (error.status === 404 ? "该资源已删除或当前身份无权查看。" :
     error.status === 401 ? "当前身份已失效，请切换身份。" : error.message);
 }
 
-export function renderAttachmentChoices(node, choices, selected, emptyText = "无附件") {
-  const available = new Map(choices.filter((item) => !item.media_type || item.media_type === "application/pdf")
-    .map((item) => [item.id, item]));
+export function renderAttachmentChoices(node, choices, selected, emptyText = "无附件", isAttachable = isWorkspaceAttachment) {
+  const available = new Map(choices.filter(isAttachable).map((item) => [item.id, item]));
   const all = new Map([...selected.map((item) => [item.id, item]), ...available]);
   const selectedIds = new Set(selected.map((item) => item.id));
   node.replaceChildren(...[...all.values()].map((item) => {
@@ -28,7 +28,8 @@ export function renderAttachmentChoices(node, choices, selected, emptyText = "�
     input.value = item.id;
     input.checked = selectedIds.has(item.id);
     const name = item.name ?? item.id;
-    const text = available.has(item.id) || item.available === true ? name : `${name}（不可用作任务附件）`;
+    const text = available.has(item.id) || (item.available === true && !item.kind && !item.media_type)
+      ? name : `${name}（不可用，取消勾选可移除）`;
     label.append(input, element("span", null, text));
     return label;
   }));
@@ -107,7 +108,8 @@ export function createTaskProposal({ api, onUpdate, onOpenConversation, isCurren
     const zone = data?.weekly?.timezone ?? localZone;
     if (![...controls.timezone.options].some((option) => option.value === zone)) controls.timezone.add(new Option(zone, zone));
     controls.timezone.value = zone;
-    renderAttachmentChoices(byId("files"), choices, proposal?.attachments ?? [], "无可选附件");
+    renderAttachmentChoices(byId("files"), choices, proposal?.attachments ?? [], "无可选附件",
+      proposal.source_run_id ? isProposalAttachment : isWorkspaceAttachment);
     byId("target").textContent = proposal?.status === "confirmed" ? "执行位置 · 任务会话" : "执行位置 · 新会话";
     renderControls();
   }

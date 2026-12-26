@@ -6,11 +6,9 @@ from pydantic import Field, StringConstraints, model_validator
 
 from app.contracts import TERMINAL_STATES, FileId, StrictModel
 from app.db import file_repository as attachments_db
-from app.db.file_access import PDF_TYPE
 from app.db.schema import schedules, task_files, task_run_requests, tasks
 from app.db.store import IdempotencyConflict, ResourceNotFound, encode, iso_utc, new_id
 from app.schedules import Instruction, schedule_summary
-from app.workspace.io import FileError
 
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 Attachments = Annotated[list[FileId], Field(max_length=12)]
@@ -46,13 +44,9 @@ class TaskService:
 
     async def validate_attachments(self, db, auth, ids, *, check_membership=True):
         try:
-            attachments = await attachments_db.resolve_files(
-                db, auth, ids, check_membership=check_membership
-            )
+            await attachments_db.resolve_files(db, auth, ids, check_membership=check_membership)
         except ResourceNotFound as exc:
             raise TaskConflict("task_file_unavailable", "A selected file is unavailable") from exc
-        if any(attachment["media_type"] != PDF_TYPE for attachment in attachments):
-            raise FileError(422, "task_attachment_type", "Task attachments must be PDF documents")
 
     async def insert_task(self, db, target, title, instruction, attachment_ids):
         task = dict(

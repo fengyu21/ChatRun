@@ -16,7 +16,9 @@ from app.agent.context_budget import (
 from app.agent.model_wire import (
     INPUT_ESTIMATOR,
     INPUT_METER_VERSION,
-    character_input_estimate,
+    MESSAGE_FRAMING,
+    InputCalibrator,
+    apply_scale,
     input_size,
     input_usage,
     measure_input,
@@ -80,9 +82,10 @@ def positions_in(blocks):
 
 
 class RollingContext:
-    def __init__(self, repository, model, settings, *, wait_for_lease=None):
+    def __init__(self, repository, model, settings, *, wait_for_lease=None, calibrator=None):
         self.repository, self.model, self.settings = repository, model, settings
         self.wait_for_lease = wait_for_lease
+        self.calibrator = calibrator if calibrator is not None else InputCalibrator()
         self.prepare_send = None
         self.snapshot = None
         self.attempted = set()
@@ -97,12 +100,15 @@ class RollingContext:
 
     def _recent(self, blocks):
         recent, total = [], 0
+        scale = self.calibrator.scale
         empty = ModelRequest(messages=[], system_instruction="")
-        overhead = measure_input(empty)[1]
+        overhead = measure_input(empty, scale=scale)[1]
         for block in reversed(blocks):
             if block.ended:
                 recent.append(block)
-                total += measure_input(with_history(empty, [block], None))[1] - overhead + 1
+                total += (
+                    measure_input(with_history(empty, [block], None), scale=scale)[1] - overhead + 1
+                )
                 if total * 5 >= self.settings.context_window:
                     break
         return recent[::-1]
@@ -134,13 +140,15 @@ class RollingContext:
 
     def _summary_plan(self, eligible, recent, checkpoint, output_tokens, limit):
         # 优先保留最新参考轮。预算不足时先减参考，再选择可完整发送的最早前缀。
+        scale = self.calibrator.scale
         for offset in range(len(recent) + 1):
             refs = recent[offset:]
             count = max_fitting(
                 len(eligible),
                 lambda size, refs=refs: (
                     measure_input(
-                        self._summary_input(eligible[:size], refs, checkpoint, output_tokens)
+                        self._summary_input(eligible[:size], refs, checkpoint, output_tokens),
+                        scale=scale,
                     )[1]
                     <= limit
                 ),
@@ -157,8 +165,14 @@ class RollingContext:
             request = await self.prepare_send(
                 request, membership_authorized=self.wait_for_lease is not None
             )
-            self.summary_input_tokens = measure_input(request)[1]
-        self.summary_character_estimate = character_input_estimate(request)
+        scale = self.calibrator.scale
+        raw_size = input_size(request)
+        self.summary_raw_tokens = raw_size.estimated_tokens
+        self.summary_input_tokens = apply_scale(raw_size.estimated_tokens, scale)
+        self.summary_calibration_scale = scale
+        self.summary_utf8_estimate = raw_size.wire_bytes + MESSAGE_FRAMING * (
+            len(request.messages) + 1
+        )
         response, parts, size = None, [], 0
         async with asyncio.timeout(self.settings.model_timeout):
             async with aclosing(self.model.stream(request)) as stream:
@@ -185,9 +199,10 @@ class RollingContext:
 
     async def compress(self, fixed, emit, *, replacement_id=None, before_generate=None):
         self.reason, self.summary_calls, self.committed = "below_waterline", 0, False
+        scale = self.calibrator.scale
         checkpoint, blocks = self.snapshot.checkpoint, self.snapshot.blocks
         candidate = with_history(fixed, blocks, checkpoint)
-        self.candidate_tokens = measure_input(candidate)[1]
+        self.candidate_tokens = measure_input(candidate, scale=scale)[1]
         if self.settings.context_policy != "rolling":
             self.reason = f"{self.settings.context_policy}_baseline"
             return
@@ -196,9 +211,9 @@ class RollingContext:
         recent = self._recent(blocks)
         # 整轮近期原文过大时，先缩小保留目标再选择待替换的完整前缀。
         if self.candidate_tokens > self.settings.input_budget:
-            while recent and measure_input(with_history(fixed, recent, checkpoint))[1] > (
-                self.settings.input_budget
-            ):
+            while recent and measure_input(with_history(fixed, recent, checkpoint), scale=scale)[
+                1
+            ] > (self.settings.input_budget):
                 recent = recent[1:]
         stops_at = recent[0].first if recent else float("inf")
         covered_before = checkpoint["covered_through"] if checkpoint else 0
@@ -229,9 +244,13 @@ class RollingContext:
                 return
             prefix, refs, request = plan
             covered = max(covered_before, prefix[-1].last)
-            estimate = measure_input(request)[1]
-            self.summary_input_tokens = estimate
-            self.summary_character_estimate = None
+            raw_size = input_size(request)
+            self.summary_raw_tokens = raw_size.estimated_tokens
+            self.summary_input_tokens = apply_scale(raw_size.estimated_tokens, scale)
+            self.summary_calibration_scale = scale
+            self.summary_utf8_estimate = raw_size.wire_bytes + MESSAGE_FRAMING * (
+                len(request.messages) + 1
+            )
             attempted_limit = limit
             started, usage, code, retry = perf_counter(), None, None, False
             if attempt == 1 and before_generate is not None:
@@ -265,6 +284,8 @@ class RollingContext:
                 replace_ranges=position_ranges(positions_in(prefix)),
                 reference_through=reference_through,
                 estimated_input_tokens=self.summary_input_tokens,
+                raw_estimated_tokens=self.summary_raw_tokens,
+                calibration_scale=round(self.summary_calibration_scale, 4),
                 input_limit_tokens=attempted_limit,
                 ms=round((perf_counter() - started) * 1000, 3),
                 usage=usage,
@@ -272,7 +293,9 @@ class RollingContext:
                     self.summary_input_tokens,
                     usage["input_tokens"] if usage is not None else None,
                     model=request.config.model_name or self.settings.model_name or None,
-                    shadow=self.summary_character_estimate,
+                    raw_estimate=self.summary_raw_tokens,
+                    calibration_scale=self.summary_calibration_scale,
+                    utf8_estimate=self.summary_utf8_estimate,
                 ),
             )
             await emit(data)
@@ -307,8 +330,9 @@ class RollingContext:
         )
         new_request = with_history(fixed, tail, values)
         if (
-            measure_input(new_request)[1] >= self.candidate_tokens
-            or measure_input(with_history(fixed, [], values))[1] > self.settings.input_budget
+            measure_input(new_request, scale=scale)[1] >= self.candidate_tokens
+            or measure_input(with_history(fixed, [], values), scale=scale)[1]
+            > self.settings.input_budget
         ):
             self.reason = "summary_no_space_saved"
             return
@@ -318,7 +342,7 @@ class RollingContext:
             def memory_fits(snapshot):
                 projected = snapshot.apply(fixed)
                 return (
-                    measure_input(with_history(projected, protected, values))[1]
+                    measure_input(with_history(projected, protected, values), scale=scale)[1]
                     <= self.settings.input_budget
                 )
 
@@ -359,19 +383,20 @@ class RollingContext:
         return "checkpoint_write_failed"
 
     def request(self, fixed):
+        scale = self.calibrator.scale
         snapshot = self.snapshot
         visible = snapshot.blocks
         checkpoint = snapshot.checkpoint
         limit = self.settings.input_budget
         policy = self.settings.context_policy
         if policy == "p1":
-            request, visible = fit_p1(fixed, visible, limit)
+            request, visible = fit_p1(fixed, visible, limit, scale=scale)
         else:
             request = with_history(fixed, visible, checkpoint)
-        if measure_input(request)[1] > limit and policy == "rolling":
+        if measure_input(request, scale=scale)[1] > limit and policy == "rolling":
             droppable = [block.last for block in visible if block.ended]
             protected = [block for block in visible if not block.ended]
-            if measure_input(with_history(fixed, protected, checkpoint))[1] > limit:
+            if measure_input(with_history(fixed, protected, checkpoint), scale=scale)[1] > limit:
                 checkpoint = None
 
             def retained(count):
@@ -381,13 +406,15 @@ class RollingContext:
             count = max_fitting(
                 len(droppable),
                 lambda size: (
-                    measure_input(with_history(fixed, retained(size), checkpoint))[1] <= limit
+                    measure_input(with_history(fixed, retained(size), checkpoint), scale=scale)[1]
+                    <= limit
                 ),
             )
             visible = retained(count)
             request = with_history(fixed, visible, checkpoint)
-        size = input_size(request)
-        if size.estimated_tokens > limit:
+        raw_size = input_size(request)
+        estimated_tokens = apply_scale(raw_size.estimated_tokens, scale)
+        if estimated_tokens > limit:
             raise failure(
                 "limit",
                 "history_snapshot_too_large",
@@ -399,9 +426,11 @@ class RollingContext:
         omitted_ranges = position_ranges(omitted)
         request.context_stats = dict(
             context_policy=ROLLING_VERSION if policy == "rolling" else policy,
-            characters=size.characters,
-            input_wire_bytes=size.wire_bytes,
-            estimated_input_tokens=size.estimated_tokens,
+            characters=raw_size.characters,
+            input_wire_bytes=raw_size.wire_bytes,
+            estimated_input_tokens=estimated_tokens,
+            raw_estimated_tokens=raw_size.estimated_tokens,
+            calibration_scale=round(scale, 4),
             input_limit_tokens=limit,
             candidate_input_tokens=self.candidate_tokens,
             waterline_tokens=self.waterline,

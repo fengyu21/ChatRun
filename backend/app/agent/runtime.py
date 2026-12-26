@@ -10,9 +10,9 @@ from app.agent.clients import ModelClient
 from app.agent.context import RunContext
 from app.agent.context_budget import omitted_tool_result
 from app.agent.model_wire import (
-    INPUT_METER_VERSION,
+    SUPPORTED_METER_VERSIONS,
+    estimate_tool_message_tokens,
     input_usage,
-    tool_message_bytes,
     tool_message_size,
 )
 from app.agent.tool_loop import LOOP_VERSION, ToolLoop, call_fingerprint, result_fingerprint
@@ -30,7 +30,7 @@ from app.contracts import (
 from app.db.chat_history import ChatInputsChanged
 from app.db.execution import RunExecution, current_attempt_error, interrupted, output_message
 from app.db.store import Store
-from app.stream_protocol import WorkerEvent
+from app.streaming.stream_protocol import WorkerEvent
 
 DELTA_FLUSH_INTERVAL = 0.1
 logger = logging.getLogger(__name__)
@@ -75,6 +75,7 @@ class AgentLoop:
         )
         resuming = run["fencing_token"] > 1
         rows = await execution.load_steps() if resuming else []
+        context.calibrator.restore_from_steps(rows)
         models = {row["iteration"]: row for row in rows if row["kind"] == "model"}
         tools = {row["tool_call_id"]: row for row in rows if row["kind"] == "tool"}
         resume_at = max(
@@ -95,7 +96,6 @@ class AgentLoop:
         policy = limits.get("loop_policy", {})
         detector = ToolLoop(policy) if policy.get("version") == LOOP_VERSION else None
         max_iterations, max_tools = limits["max_iterations"], limits["max_tool_calls"]
-        context.stable_metadata = max_tools is None
         decision_count = 0
 
         for iteration in count(1):
@@ -148,7 +148,13 @@ class AgentLoop:
                     )
                 else:
                     step_id = step["id"] if step else None
-                    current, metadata_index = context.current, context.metadata_index
+                    snapshot = (
+                        context.current,
+                        context.metadata_index,
+                        list(context.base_inventory),
+                        set(context.announced_file_ids),
+                        context.metadata_anchored,
+                    )
                     for attempt in range(3):
                         step_id, request = await context.prepare_model_step(
                             iteration,
@@ -166,7 +172,13 @@ class AgentLoop:
                                     "Attachment access kept changing during preparation",
                                     "runtime",
                                 ) from exc
-                            context.current, context.metadata_index = current, metadata_index
+                            (
+                                context.current,
+                                context.metadata_index,
+                                context.base_inventory,
+                                context.announced_file_ids,
+                                context.metadata_anchored,
+                            ) = snapshot
                         else:
                             break
 
@@ -226,9 +238,12 @@ class AgentLoop:
                 )
             context.append_calls(output)
             references[context.current[-1].model_dump_json()] = ["model", step_id]
-            metered = context.batch_meter_version == INPUT_METER_VERSION
+            metered = context.batch_meter_version in SUPPORTED_METER_VERSIONS
+            scale = context.calibrator.scale
             reserves = (
-                [self.tools.receipt_reserve(call) for call in output.tool_calls] if metered else []
+                [self.tools.receipt_reserve(call, scale=scale) for call in output.tool_calls]
+                if metered
+                else []
             )
             decisions = [None] * len(output.tool_calls)
             if detector is not None:
@@ -242,7 +257,8 @@ class AgentLoop:
                     ):
                         if decision.get("action") in {"warn", "repeat"}:
                             reserves[index] = max(
-                                reserves[index], tool_message_bytes(loop_reply(call))
+                                reserves[index],
+                                estimate_tool_message_tokens(loop_reply(call), scale=scale),
                             )
             after_batch = (
                 None if max_tools is None else max(0, max_tools - len(seen_calls) - len(batch_ids))
@@ -264,10 +280,12 @@ class AgentLoop:
                         raise interrupted()
                     tool_step, budget = old["id"], old["execution"]["budget"]
                     budget_version = old["execution"].get("input_meter_version")
+                    tool_scale = old["execution"].get("calibration_scale", scale)
                     loop_info = old["execution"].get("loop")
                 else:
                     remaining = len(output.tool_calls) - index
                     budget_version = context.batch_meter_version
+                    tool_scale = scale
                     if metered:
                         spare = context.tool_input_headroom(after_batch) - sum(reserves[index:])
                         if spare < 0:
@@ -294,6 +312,7 @@ class AgentLoop:
                             index=index,
                             budget=budget,
                             input_meter_version=budget_version,
+                            calibration_scale=tool_scale,
                             read_only=self.tools.is_read_only(call.name),
                             loop=loop_info,
                         ),
@@ -309,6 +328,7 @@ class AgentLoop:
                     memory_versions=context.memory_versions,
                     memory_write_allowed=context.memory_write_allowed,
                     input_meter_version=budget_version,
+                    calibration_scale=tool_scale,
                     result_wire_limit=self.tools.result_wire_limit(call.name),
                 )
                 result, loop_info = await self._tool_step(
@@ -418,14 +438,18 @@ class AgentLoop:
                 continue
             break
 
+        raw_tokens = input_stats["raw_estimated_tokens"]
+        provider_tokens = output.usage.input_tokens if output.usage is not None else None
         step_usage = {
             "finish_reason": output.finish_reason,
             "ms": round((perf_counter() - model_started) * 1000, 3),
             "input_measurement": input_usage(
                 input_stats["estimated_input_tokens"],
-                output.usage.input_tokens if output.usage is not None else None,
+                provider_tokens,
                 model=request.config.model_name or self.settings.model_name or None,
-                shadow=input_stats["character_estimate_tokens"],
+                raw_estimate=raw_tokens,
+                calibration_scale=input_stats["calibration_scale"],
+                utf8_estimate=input_stats["utf8_bytes_estimate"],
             ),
             **(output.usage.model_dump(exclude_none=True) if output.usage else {}),
         }
@@ -448,6 +472,7 @@ class AgentLoop:
         else:
             # 发布移动可能先于数据库提交。先保存完整响应供接管者重试发布事务。
             await execution.save_final_response(step_id, output, step_usage)
+        context.calibrator.observe(raw_tokens, provider_tokens)
         return output, step_usage
 
     async def _tool_step(self, execution, call, record, tool_context, limits, wait_for_lease, loop):
@@ -476,8 +501,8 @@ class AgentLoop:
                 )
         observation = None
         size = (
-            tool_message_size(result)
-            if tool_context.input_meter_version == INPUT_METER_VERSION
+            tool_message_size(result, scale=tool_context.calibration_scale)
+            if tool_context.input_meter_version in SUPPORTED_METER_VERSIONS
             else None
         )
         if size is not None and (
@@ -595,7 +620,10 @@ class AgentLoop:
                 outgoing = await context.prepare_send(request, membership_authorized=True)
                 input_stats = outgoing.context_stats
                 await execution.record_context_stats(
-                    step_id, outgoing.context_stats, context.redactions(outgoing)
+                    step_id,
+                    outgoing.context_stats,
+                    context.redactions(outgoing),
+                    missing_schedule_files=context.missing_schedule_files,
                 )
                 async with aclosing(self.model.stream(outgoing)) as stream:
                     while True:

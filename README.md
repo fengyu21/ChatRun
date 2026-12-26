@@ -117,7 +117,8 @@ PYTHON_DOTENV_DISABLED=1 PYTHONPATH=backend .venv/bin/python -m dotenv -f .env.r
 
 > 阅读第 2 到 4 页，列出实验条件和样本量，标注页码，最后导出一份 Markdown 报告。
 
-想测试定时执行，可以在聊天中提出每周计划，核对时间、时区和任务说明后再确认。到期时需要 API 和 Worker 都在线。
+想测试定时执行，可以在聊天中提出每周计划，核对时间、时区和任务说明后再确认。
+默认由 API 进程内嵌扫描到期计划（`P1_ENABLE_SCHEDULER=1`），到期时需要调度进程（内嵌于 API 或独立 `python -m app.scheduler`）和 Worker 都在线；如需解耦 API 与到期扫描，可在 API 环境设置 `P1_ENABLE_SCHEDULER=0` 并单独运行 `python -m app.scheduler`（同样从进程环境与 `.env` 读取 `DATABASE_URL`、`P0_DATABASE_SCHEMA`、`P1_SCHEDULE_SCAN_INTERVAL` 等配置）。
 
 ### 启动排查
 
@@ -161,7 +162,7 @@ API 就绪检查和 Worker 写新报告前都会调用 `HeadBucket`，两者均�
 ```sh
 docker pull postgres:17-alpine
 python -m pytest -q
-node scripts/test-frontend.mjs
+node scripts/frontend/unit.mjs
 ```
 
 真实模型测试需要显式开启，可能产生费用。数据库测试仅使用隔离环境，切勿将 `TEST_DATABASE_URL` 指向业务库。
@@ -176,9 +177,9 @@ node scripts/test-frontend.mjs
 
 - API 和 Worker 通过 PostgreSQL 和对象存储交接文件，无需挂载共享目录。本地验证不能覆盖跨主机网络分区或生产容量。
 - 文件删除后，额度要等存储清理完成才释放。备份恢复前请阅读[删除和对账](ARCHITECTURE.md#删除和对账)。
-- 未适配分词器的模型使用保守的字节估算，中文材料可能提前触发摘要。默认窗口配置不代表供应商实际支持的窗口。
+- 未内置各厂商专用分词器，输入预算采用多文字启发式估算并结合上游 `usage.input_tokens` 在线校准（带安全上下限）；首轮请求或未返回用量的模型仍依赖启发式估算。默认窗口配置不代表供应商实际支持的窗口。
 - 模型已开始对外输出但完整结果尚未落库时，接管可能以中断结束。外部调用不能保证恰好一次。
-- 本地示例面向回环地址。对外部署需配置 HTTPS、精确的允许来源和 `P41_COOKIE_SECURE=1`。登录与注册限流按进程计数。
+- 本地示例面向回环地址。对外部署需配置 HTTPS、精确的允许来源和 `P41_COOKIE_SECURE=1`。配置 Redis 时登录与注册限流在多 API 实例间共享，未启用或不可用时回退为按进程计数。
 
 ## 许可
 

@@ -126,8 +126,28 @@ async def test_chat_completions_sdk_uses_config_and_assembles_fragmented_tool_ca
     assert events[-1].tool_calls[0].arguments == {"query": "hello"}
     assert events[-1].usage.total_tokens == 18
     assert captured[0]["model"] == "configured-model" and captured[0]["stream"] is True
+    assert captured[0]["stream_options"] == {"include_usage": True}
     assert captured[0]["tools"][0]["function"]["name"] == "lookup"
     assert captured[0]["messages"][0]["role"] == "system"
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_stream_usage_can_be_disabled_and_missing_usage_never_replays(enabled):
+    sent = []
+
+    def respond(http_request):
+        sent.append(json.loads(http_request.content))
+        return sse_response([chat_chunk({"content": "ok"}), chat_chunk(finish="stop")])
+
+    model = OpenAIChatModel(
+        model_settings(model_stream_usage=enabled), transport=httpx.MockTransport(respond)
+    )
+    events = await collect(model)
+    assert len(sent) == 1 and events[-1].usage is None
+    if enabled:
+        assert sent[0]["stream_options"] == {"include_usage": True}
+    else:
+        assert "stream_options" not in sent[0]
 
 
 @pytest.mark.parametrize("limit", [8_000, 9_000])

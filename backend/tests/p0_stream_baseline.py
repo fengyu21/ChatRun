@@ -12,14 +12,14 @@ from math import ceil
 
 import pytest
 import sqlalchemy as sa
-from app import conversation_events
 from app.contracts import ModelDelta, ModelResponse
 from app.db.schema import run_events, runs
+from app.streaming import conversation_events
 from app.worker import running_worker
 from conftest import auth, conversation, database_settings, formal_answer, headers, parse_sse
 from r04_fixtures import redis_container as redis_container
-from test_p1_files import live_api
-from test_r02_chat_history import inspect_message, receipt
+from test_chat_history import inspect_message, receipt
+from test_file_upload_http import live_api
 
 RUNS, READERS = 10, 2
 CHUNK = "x" * 40

@@ -507,6 +507,52 @@ async def wait_run(client, run_id, user="user-a"):
             await asyncio.sleep(0.01)
 
 
+async def persisted_events(store, run_id, *, actor=None, after=0):
+    subject = actor or auth()
+    cursor = after
+    events = []
+    while True:
+        page, _ = await store.read_events(subject, run_id, cursor)
+        if not page:
+            break
+        events.extend(page)
+        cursor = page[-1]["seq"]
+        if len(page) < 100:
+            break
+    return events
+
+
+async def wait_persisted_event(
+    store,
+    run_id,
+    predicate,
+    *,
+    actor=None,
+    after=0,
+    timeout=10.0,  # noqa: ASYNC109
+    interval=0.02,
+):
+    subject = actor or auth()
+    cursor = after
+    delay = interval
+    async with asyncio.timeout(timeout):
+        while True:
+            page, state = await store.read_events(subject, run_id, cursor)
+            for event in page:
+                cursor = event["seq"]
+                if predicate(event):
+                    return event
+            if len(page) == 100:
+                delay = interval
+                continue
+            if state in TERMINAL_STATES:
+                raise AssertionError(
+                    f"Run {run_id} ended in {state!r} without matching persisted event"
+                )
+            await asyncio.sleep(delay)
+            delay = min(delay * 1.5, 0.2)
+
+
 async def formal_answer(client, conversation_id, run_id, events):
     (terminal,) = [event for event in events if event["type"] == "run.finished"]
     message_id = terminal["data"].get("message_id")

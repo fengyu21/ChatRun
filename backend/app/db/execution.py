@@ -16,7 +16,7 @@ from app.contracts import (
     ToolResult,
     failure,
 )
-from app.db.authorization_audit import write_event
+from app.db.authorization_audit import file_audit_id, write_best_effort_events, write_event
 from app.db.run_lease import MEMBERSHIP_INACTIVE, RunLease, database_now, execution_member_active
 from app.db.schema import execution_parts, messages, run_events, runs, steps
 
@@ -150,6 +150,9 @@ class RunExecution:
             ),
             "stats": request.context_stats,
             "inventory": context.inventory,
+            "base_inventory": context.base_inventory,
+            "announced_file_ids": sorted(context.announced_file_ids),
+            "metadata_anchored": context.metadata_anchored,
             "files": sorted(context.allowed),
             "metadata_index": context.metadata_index,
             "accepted_count": context.accepted_count,
@@ -222,7 +225,7 @@ class RunExecution:
             if saved != json.loads(json.dumps(manifest)):
                 raise
 
-    async def record_context_stats(self, step_id, stats, redactions):
+    async def record_context_stats(self, step_id, stats, redactions, *, missing_schedule_files=()):
         async with self.store.transaction() as db:
             await self.store.require_lease(db, self.lease)
             previous = (
@@ -244,8 +247,29 @@ class RunExecution:
                     await self.store._event(db, self.lease.run_id, "context.stats", stats, step_id)
                 )["seq"]
             )
-            if redactions:
+            if redactions or missing_schedule_files:
                 attempt = await db.scalar(sa.select(steps.c.attempt).where(self._step(step_id)))
+            if missing_schedule_files:
+                await write_best_effort_events(
+                    db,
+                    self.run,
+                    [
+                        dict(
+                            action="context_redacted",
+                            resource_type="file",
+                            resource_id=file_audit_id(file_id),
+                            result="replaced",
+                            reason="schedule_attachment_unavailable",
+                            schedule_id=self.run["schedule_id"],
+                            run_id=self.lease.run_id,
+                            step_id=step_id,
+                            attempt=attempt,
+                            event_seq=seq,
+                        )
+                        for file_id in sorted(missing_schedule_files)
+                    ],
+                )
+            if redactions:
                 source_steps = dict(
                     (
                         await db.execute(

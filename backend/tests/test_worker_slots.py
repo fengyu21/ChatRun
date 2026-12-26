@@ -11,7 +11,7 @@ from app.config import Settings
 from app.contracts import ModelResponse
 from app.db.run_lease import RunLease
 from app.db.schema import runs
-from app.run_publisher import PublishLease
+from app.streaming.run_publisher import PublishLease
 from app.worker import Worker, running_worker
 from conftest import (
     StubModel,

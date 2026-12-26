@@ -4,12 +4,11 @@ from collections.abc import Collection, Mapping
 from typing import Any
 
 import sqlalchemy as sa
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.dialects.postgresql import aggregate_order_by, insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.auth import AuthContext
 from app.db.file_access import (
-    allows_report_attachments,
     attachable_document,
     readable_file,
     run_attachment,
@@ -26,6 +25,7 @@ from app.db.schema import (
     runs,
     task_files,
     task_proposals,
+    tasks,
 )
 
 _REFERENCE_COLUMNS = {message_files: "message_id", run_files: "run_id", task_files: "task_id"}
@@ -86,22 +86,29 @@ async def snapshot_files(
     file_ids: Collection[str],
     *,
     keep_existing: bool = False,
+    scheduled: bool = False,
 ) -> None:
     if file_ids:
         # Serialize new references with deletion of the source conversation.
+        eligible = sa.and_(files.c.state == "ready", files.c.tenant_id == owner["tenant_id"])
+        if scheduled:
+            # Only the immutable Run snapshot retains unavailable IDs. Never grant
+            # a Run reference to a document that is inaccessible at enqueue time.
+            auth = AuthContext(owner["user_id"], owner["tenant_id"], (owner["tenant_id"],))
+            eligible = sa.and_(readable_file(auth), attachable_document())
         ready = set(
             await db.scalars(
                 sa.select(files.c.id)
-                .where(
-                    files.c.id.in_(file_ids),
-                    files.c.state == "ready",
-                    files.c.tenant_id == owner["tenant_id"],
-                )
+                .where(files.c.id.in_(file_ids), eligible)
                 .order_by(files.c.id)
                 .with_for_update(read=True, key_share=True)
             )
         )
-        if missing := set(file_ids) - ready:
+        if scheduled:
+            if not ready:
+                return
+            file_ids = sorted(ready)
+        elif missing := set(file_ids) - ready:
             raise AttachmentUnavailable(missing)
         parent_column = _REFERENCE_COLUMNS[table]
         statement = insert(table).on_conflict_do_nothing() if keep_existing else table.insert()
@@ -205,6 +212,19 @@ async def message_attachments(
     ]
 
 
+def legacy_task_attachment_ids():
+    return (
+        sa.select(sa.func.jsonb_agg(aggregate_order_by(task_files.c.file_id, task_files.c.file_id)))
+        .where(
+            task_files.c.task_id == tasks.c.id,
+            task_files.c.tenant_id == tasks.c.tenant_id,
+            task_files.c.user_id == tasks.c.user_id,
+        )
+        .correlate(tasks)
+        .scalar_subquery()
+    )
+
+
 async def detach_conversation(
     db: AsyncConnection, auth: AuthContext, conversation_id: str, run_ids: sa.Select
 ) -> list[str]:
@@ -214,6 +234,26 @@ async def detach_conversation(
             sa.select(files.c.id).where(source_files).order_by(files.c.id).with_for_update()
         )
     )
+    if report_ids:
+        # Legacy direct schedules only stored task_files. Preserve the whole selection
+        # before removing any links, in the same reference-before-task lock order as edits.
+        affected = (
+            sa.select(task_files.c.task_id)
+            .where(
+                owner_scope(task_files, auth),
+                task_files.c.conversation_id != conversation_id,
+                task_files.c.file_id.in_(report_ids),
+            )
+            .order_by(task_files.c.task_id, task_files.c.file_id)
+            .with_for_update()
+        )
+        await db.execute(
+            tasks.update()
+            .where(
+                owner_scope(tasks, auth), tasks.c.attachment_ids.is_(None), tasks.c.id.in_(affected)
+            )
+            .values(attachment_ids=legacy_task_attachment_ids())
+        )
     for refs in (message_files, run_files, task_files):
         # 本会话的引用及其他会话对本会话报告的引用都随删除解除。
         await db.execute(
@@ -263,7 +303,7 @@ async def run_documents(
                 sa.and_(
                     run_attachment(auth, run["id"]),
                     readable_file(auth, check_membership=check_membership),
-                    attachable_document(reports=allows_report_attachments(run)),
+                    attachable_document(),
                 ),
                 staged_report(auth, run["id"], check_membership=check_membership),
             )
@@ -285,6 +325,7 @@ async def run_inputs(
             run_files.c.run_id == run_id,
             owner_scope(run_files, auth),
             readable_file(auth),
+            attachable_document(),
         )
         .order_by(files.c.created_at.desc(), files.c.id)
     )

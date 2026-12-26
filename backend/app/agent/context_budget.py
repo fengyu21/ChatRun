@@ -44,18 +44,18 @@ def omitted_tool_result(result):
     )
 
 
-def fit_p1(fixed, history, input_limit):
+def fit_p1(fixed, history, input_limit, *, scale: float = 1.0):
     current = list(fixed.messages)
     request = fixed.model_copy(update={"messages": current})
-    if measure_input(request)[1] > input_limit:
+    if measure_input(request, scale=scale)[1] > input_limit:
         # 保留 tool_call_id 和工具响应消息，使每个调用仍有匹配的响应。
         for index, message in enumerate(current):
             if message.tool_result is not None:
                 compact = omitted_tool_result(message.tool_result)
                 current[index] = message.model_copy(update={"tool_result": compact})
-                if measure_input(request)[1] <= input_limit:
+                if measure_input(request, scale=scale)[1] <= input_limit:
                     break
-    if measure_input(request)[1] > input_limit:
+    if measure_input(request, scale=scale)[1] > input_limit:
         raise failure(
             "limit", "context_too_large", "Required messages exceed model input budget", "runtime"
         )
@@ -71,7 +71,7 @@ def fit_p1(fixed, history, input_limit):
         request.messages = with_earlier_messages(
             current, history_messages(reversed(recent[:count]))
         )
-        return measure_input(request)[1] <= input_limit
+        return measure_input(request, scale=scale)[1] <= input_limit
 
     count = max_fitting(len(recent), fits)
     retained = list(reversed(recent[:count]))

@@ -74,13 +74,16 @@ async def test_real_http_sse_disconnect_and_resume(tmp_path):
             assert response.status_code == 202
             run_id = response.json()["run_id"]
             await asyncio.wait_for(started.wait(), 2)
-            async with client.stream("GET", f"/runs/{run_id}/events", headers=headers()) as stream:
+            stream_path = f"/conversations/{conv}/stream?stream_version=2"
+            async with client.stream("GET", stream_path, headers=headers()) as stream:
                 assert stream.headers["content-type"].startswith("text/event-stream")
-                assert stream.headers["cache-control"] == "no-cache"
+                assert "no-store" in stream.headers["cache-control"]
                 async for line in stream.aiter_lines():
                     if line.startswith("data: "):
-                        first = parse_sse(line)[0]
+                        initial = parse_sse(line)[0]
                         break
+            assert initial["type"] == "conversation.snapshot"
+            assert initial["data"]["stream_run_id"] == run_id
             # The HTTP connection is now really closed, not just a generator mock.
             await asyncio.sleep(0.02)
             state = (await client.get(f"/runs/{run_id}", headers=headers())).json()["state"]
@@ -92,16 +95,23 @@ async def test_real_http_sse_disconnect_and_resume(tmp_path):
                     if run["state"] == "succeeded":
                         break
                     await asyncio.sleep(0.01)
-            replay = await client.get(
-                f"/runs/{run_id}/events?after={first['seq']}", headers=headers()
-            )
-            events = parse_sse(replay.text)
-            assert events and all(e["seq"] > first["seq"] for e in events)
-            assert events[-1]["type"] == "run.finished"
+            async with client.stream("GET", stream_path, headers=headers()) as reconnected:
+                assert reconnected.status_code == 200
+                async for line in reconnected.aiter_lines():
+                    if line.startswith("data: "):
+                        resumed = parse_sse(line)[0]
+                        break
+            assert resumed["type"] == "conversation.snapshot"
+            assert resumed["data"]["stream_run_id"] is None
+            assert resumed["data"]["latest_finished_run_id"] == run_id
+            trace = await client.get(f"/runs/{run_id}/trace", headers=headers())
+            assert trace.status_code == 200
+            assert trace.json()["events"][-1]["type"] == "run.finished"
             messages = (
                 await client.get(f"/conversations/{conv}/messages", headers=headers())
             ).json()["messages"]
             assert [m["role"] for m in messages] == ["user", "assistant"]
+            assert messages[1]["id"] == resumed["data"]["latest_message_id"]
     finally:
         release.set()
         server.should_exit = True

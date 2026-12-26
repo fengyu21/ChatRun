@@ -15,6 +15,7 @@ class Settings:
     model_base_url: str = ""
     model_name: str = ""
     model_api_key: str = field(default="", repr=False)
+    model_stream_usage: bool = True
     model_timeout: float = 120.0
     model_max_tokens: int = DEFAULT_MODEL_MAX_TOKENS
     tavily_api_key: str = field(default="", repr=False)
@@ -30,7 +31,6 @@ class Settings:
     auth_account_failures: int = 10
     auth_address_failures: int = 50
     upstream_timeout: float = 10.0
-    event_poll_interval: float = 0.05
     heartbeat_interval: float = 10.0
     repair_interval: float = 1.0
     enable_scheduler: bool = True
@@ -64,6 +64,9 @@ class Settings:
     s3_probe_timeout: float = 1.0
     upload_slots: int = 4
     download_slots: int = 4
+    download_delivery_slots: int = 16
+    download_delivery_wait: float = 1.0
+    download_delivery_timeout: float = 120.0
     pdf_slots: int = 2
     pdf_cache_bytes: int = 32 * 1024 * 1024
     pdf_cache_retention: float = 3600
@@ -93,7 +96,6 @@ class Settings:
             "model_timeout",
             "model_max_tokens",
             "upstream_timeout",
-            "event_poll_interval",
             "heartbeat_interval",
             "repair_interval",
             "schedule_scan_interval",
@@ -120,6 +122,8 @@ class Settings:
             "receive_timeout",
             "upload_timeout",
             "download_timeout",
+            "download_delivery_wait",
+            "download_delivery_timeout",
             "pdf_memory_mb",
             "memory_user_bytes",
             "memory_project_bytes",
@@ -136,6 +140,7 @@ class Settings:
             "worker_concurrency",
             "upload_slots",
             "download_slots",
+            "download_delivery_slots",
             "pdf_slots",
             "auth_register_slots",
             "auth_register_limit",
@@ -228,6 +233,9 @@ class Settings:
         secure = os.getenv("P41_COOKIE_SECURE", str(int(cls.auth_cookie_secure)))
         if secure not in {"0", "1"}:
             raise ValueError("P41_COOKIE_SECURE must be 0 or 1")
+        usage = os.getenv("OPENAI_STREAM_USAGE", str(int(cls.model_stream_usage)))
+        if usage not in {"0", "1"}:
+            raise ValueError("OPENAI_STREAM_USAGE must be 0 or 1")
         memory = os.getenv("P45_MEMORY_ENABLED", str(int(cls.memory_enabled)))
         if memory not in {"0", "1"}:
             raise ValueError("P45_MEMORY_ENABLED must be 0 or 1")
@@ -256,6 +264,15 @@ class Settings:
             s3_probe_timeout=float(os.getenv("P1_S3_PROBE_TIMEOUT", cls.s3_probe_timeout)),
             upload_slots=int(os.getenv("P1_UPLOAD_SLOTS", cls.upload_slots)),
             download_slots=int(os.getenv("P1_DOWNLOAD_SLOTS", cls.download_slots)),
+            download_delivery_slots=int(
+                os.getenv("P1_DOWNLOAD_DELIVERY_SLOTS", cls.download_delivery_slots)
+            ),
+            download_delivery_wait=float(
+                os.getenv("P1_DOWNLOAD_DELIVERY_WAIT", cls.download_delivery_wait)
+            ),
+            download_delivery_timeout=float(
+                os.getenv("P1_DOWNLOAD_DELIVERY_TIMEOUT", cls.download_delivery_timeout)
+            ),
             pdf_cache_bytes=int(os.getenv("P1_PDF_CACHE_BYTES", cls.pdf_cache_bytes)),
             pdf_cache_retention=float(os.getenv("P1_PDF_CACHE_RETENTION", cls.pdf_cache_retention)),
             pdf_slots=int(os.getenv("P1_PDF_SLOTS", cls.pdf_slots)),
@@ -267,6 +284,7 @@ class Settings:
             model_base_url=os.getenv("OPENAI_BASE_URL") or os.getenv("LLM_BASE_URL", ""),
             model_name=os.getenv("OPENAI_MODEL") or os.getenv("LLM_MODEL", ""),
             model_api_key=os.getenv("OPENAI_API_KEY") or os.getenv("LLM_API_KEY", ""),
+            model_stream_usage=usage == "1",
             model_timeout=float(
                 os.getenv("P0_MODEL_TIMEOUT") or os.getenv("LLM_TIMEOUT", str(cls.model_timeout))
             ),

@@ -17,6 +17,7 @@ from app.workspace.objects import ObjectStore
 logger = logging.getLogger(__name__)
 BATCH = 32
 RETRY_SECONDS = 5
+DELETE_CLAIM_SECONDS = 60
 
 
 def due() -> sa.ColumnElement[bool]:
@@ -167,9 +168,33 @@ class ObjectCleanup:
         await self._sweep_files("artifact", file_ids)
         await self._collect("artifact", file_ids=file_ids)
 
+    async def _claim_delete(self, record: Row):
+        # Claim immediately before I/O so slow siblings do not age a whole batch.
+        # An expired claim may cause a duplicate DELETE, which remains idempotent.
+        async with self.store.engine.begin() as db:
+            return await db.scalar(
+                objects.update()
+                .where(
+                    objects.c.id == record.id,
+                    objects.c.storage_key == record.storage_key,
+                    objects.c.state == "cleanup",
+                    sa.or_(
+                        objects.c.cleanup_after.is_(None),
+                        objects.c.cleanup_after <= sa.func.clock_timestamp(),
+                    ),
+                )
+                .values(
+                    cleanup_after=sa.func.clock_timestamp()
+                    + timedelta(seconds=DELETE_CLAIM_SECONDS)
+                )
+                .returning(objects.c.cleanup_after)
+            )
+
     async def _collect(
         self, kind: str, *, attempt: str | None = None, file_ids: list[str] | None = None
     ) -> None:
+        if self.objects is None:
+            return
         query = (
             sa.select(objects)
             .join(files)
@@ -190,6 +215,13 @@ class ObjectCleanup:
         records = await self._batch(query, objects.c.id, queue)
         for record in records:
             try:
+                claim = await self._claim_delete(record)
+            except Exception as exc:
+                logger.warning("Object cleanup claim deferred: %s", type(exc).__name__)
+                continue
+            if claim is None:
+                continue
+            try:
                 await self._remove_object(record)
             except Exception as exc:
                 logger.warning("Object cleanup deferred: %s", type(exc).__name__)
@@ -197,7 +229,11 @@ class ObjectCleanup:
                     async with self.store.transaction() as db:
                         await db.execute(
                             objects.update()
-                            .where(objects.c.id == record.id, objects.c.state == "cleanup")
+                            .where(
+                                objects.c.id == record.id,
+                                objects.c.state == "cleanup",
+                                objects.c.cleanup_after == claim,
+                            )
                             .values(
                                 cleanup_after=sa.func.clock_timestamp()
                                 + timedelta(seconds=RETRY_SECONDS)

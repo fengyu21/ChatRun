@@ -8,13 +8,13 @@ from conftest import (
     conversation,
     headers,
     message_run_id,
-    parse_sse,
+    persisted_events,
     post_message,
     running_app,
     submit,
     wait_run,
 )
-from test_p1_files import paper, pdf_upload
+from test_file_upload_http import paper, pdf_upload
 
 
 class GatedModel(StubModel):
@@ -93,14 +93,16 @@ async def test_supplement_enters_next_model_request_after_tool_result(tmp_path, 
         assert first["messages"][-1]["content"] == "Initial question"
         assert second["messages"][-1]["content"] == "Use the new PDF"
         if loop_mode == "observe":
-            assert roles == ["system", "user", "assistant", "tool", "user", "user"]
-            assistant, tool, metadata = second["messages"][2:5]
-            assert "Tool calls remaining in this run" in metadata["content"]
+            assert roles == ["system", "user", "user", "assistant", "tool", "user", "user"]
+            runtime_meta, initial, assistant, tool, metadata = second["messages"][1:6]
+            assert "Tool calls remaining in this run" in runtime_meta["content"]
+            assert initial["content"] == "Initial question"
         else:
-            assert roles == ["system", "user", "user", "assistant", "tool", "user"]
-            metadata, initial, assistant, tool = second["messages"][1:5]
+            assert roles == ["system", "user", "assistant", "tool", "user", "user"]
+            initial, assistant, tool, metadata = second["messages"][1:5]
             assert initial["content"] == "Initial question"
             assert "Tool calls remaining" not in metadata["content"]
+            assert first["messages"] == second["messages"][: len(first["messages"])]
         assert file_id in metadata["content"]
         assert file_id not in second["messages"][0]["content"]
         assert assistant["tool_calls"][0]["id"] == tool["tool_call_id"]
@@ -109,8 +111,7 @@ async def test_supplement_enters_next_model_request_after_tool_result(tmp_path, 
             "tool",
             "model",
         ]
-        response = await client.get(f"/runs/{run_id}/events", headers=headers())
-        events = parse_sse(response.text)
+        events = await persisted_events(api.state.store, run_id)
         applied = [e for e in events if e["type"] == "inputs.applied"]
         assert [e["data"]["message_ids"] for e in applied] == [[m["id"]] for m in pending]
         model_starts = [
@@ -145,7 +146,7 @@ async def test_unread_supplements_start_one_followup_run(tmp_path, fails):
         if fails
         else None,
     )
-    async with running_app(tmp_path, model=model) as (_api, client):
+    async with running_app(tmp_path, model=model) as (api, client):
         conv = await conversation(client)
         run_id = (await submit(client, conv, "Initial question")).json()["run_id"]
         await asyncio.wait_for(model.started.wait(), 3)
@@ -157,8 +158,7 @@ async def test_unread_supplements_start_one_followup_run(tmp_path, fails):
             assert await message_run_id(client, conv, submitted[-1], headers()) == run_id
         model.release.set()
         assert (await wait_run(client, run_id))["state"] == ("failed" if fails else "succeeded")
-        stream = await client.get(f"/runs/{run_id}/events?after=2", headers=headers())
-        terminal = parse_sse(stream.text)[-1]
+        terminal = (await persisted_events(api.state.store, run_id, after=2))[-1]
         assert terminal["type"] == "run.finished"
         followup = terminal["data"]["followup_run_id"]
         assert (await wait_run(client, followup))["state"] == "succeeded"
@@ -189,7 +189,7 @@ async def test_supplement_that_exceeds_remaining_input_budget_is_forwarded(tmp_p
             tool_calls=[ToolCall(id="search", name="web_search", arguments={"query": "example"})]
         )
     )
-    async with running_app(tmp_path, model=model, model_input_tokens=16_000) as (_api, client):
+    async with running_app(tmp_path, model=model, model_input_tokens=9_000) as (api, client):
         conv = await conversation(client)
         run_id = (await submit(client, conv, "甲" * 2900)).json()["run_id"]
         await asyncio.wait_for(model.started.wait(), 3)
@@ -201,8 +201,7 @@ async def test_supplement_that_exceeds_remaining_input_budget_is_forwarded(tmp_p
         )
         model.release.set()
         assert (await wait_run(client, run_id))["state"] == "succeeded"
-        stream = await client.get(f"/runs/{run_id}/events", headers=headers())
-        followup = parse_sse(stream.text)[-1]["data"]["followup_run_id"]
+        followup = (await persisted_events(api.state.store, run_id))[-1]["data"]["followup_run_id"]
         assert (await wait_run(client, followup))["state"] == "succeeded"
         business = [context for context in model.contexts if context.tools]
         assert len(business) == 3

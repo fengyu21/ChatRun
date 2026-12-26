@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from app.run_publisher import RunPublisher
+    from app.streaming.run_publisher import RunPublisher
 
 
 @dataclass(frozen=True)

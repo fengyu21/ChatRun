@@ -12,7 +12,7 @@ from app.config import Settings
 from conftest import running_app
 from r04_fixtures import redis_container as redis_container
 from r04_fixtures import requires_redis
-from test_p41_auth import ORIGIN, credentials, login, register
+from test_auth_sessions import ORIGIN, credentials, login, register
 
 
 def test_attempt_capacity_and_expiry(monkeypatch):

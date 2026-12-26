@@ -4,10 +4,10 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.auth import AuthContext
+from app.contracts import FileError
 from app.db.resources import owner_scope
 from app.db.schema import files, memberships
 from app.db.schema import workspace_quotas as quotas
-from app.workspace.io import FileError
 
 
 async def reserve(db: AsyncConnection, auth: AuthContext, size: int) -> None:

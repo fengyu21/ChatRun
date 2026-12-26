@@ -6,7 +6,7 @@
   <title>ChatRun</title>
   <link rel="stylesheet" href="./app.css?v=17">
   <script src="./runtime-config.js"></script>
-  <script type="module" src="./js/app.js?v=32"></script>
+  <script type="module" src="./js/app.js?v=33"></script>
 </head>
 <body data-debug-open="true">
   <main class="auth-shell" id="auth-shell" aria-labelledby="auth-title">
@@ -223,7 +223,7 @@
           </label>
         </div>
         <details class="schedule-attachments" id="schedule-attachments">
-          <summary>选择 PDF 附件</summary>
+          <summary>选择附件（可读的 PDF 或本人已发布的 Markdown 报告）</summary>
           <p class="panel-message" id="schedule-file-status" role="status" hidden></p>
           <div class="schedule-file-options" id="schedule-file-options"></div>
         </details>
@@ -260,7 +260,7 @@
             <label class="field"><span class="field__label">时区</span><select name="timezone"></select></label>
           </div>
           <p class="panel-message" id="task-proposal-next" hidden></p>
-          <div class="field"><span class="field__label">PDF 附件</span>
+          <div class="field"><span class="field__label">任务附件</span>
             <div class="schedule-file-options" id="task-proposal-files"></div>
           </div>
         </fieldset>
@@ -289,13 +289,14 @@
           <fieldset class="task-fields" id="task-detail-fields">
             <label class="field"><span class="field__label">任务标题</span><input name="title" maxlength="120" required></label>
             <label class="field"><span class="field__label">任务指令</span><textarea name="instruction" rows="4" maxlength="4000" required></textarea></label>
-            <details><summary>编辑 PDF 附件</summary><div class="schedule-file-options" id="task-detail-files"></div></details>
+            <details><summary>编辑附件</summary><div class="schedule-file-options" id="task-detail-files"></div></details>
           </fieldset>
           <button type="submit" class="button button--ghost" id="task-detail-save">保存任务</button>
         </form>
         <section class="task-schedule" id="task-schedule" aria-labelledby="task-schedule-title" hidden>
           <h3 id="task-schedule-title">定时计划</h3>
           <p class="panel-message" id="task-detail-schedule"></p>
+          <p class="panel-message">计划启用期间，即使附件缺失或无权读取，任务仍会按时执行。</p>
           <div class="resource-actions">
             <button type="button" class="button button--ghost" id="task-schedule-edit">编辑排期</button>
             <button type="button" class="button button--ghost" id="task-schedule-disable">停用</button>

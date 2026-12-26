@@ -1,6 +1,6 @@
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 from uuid import uuid4
 
@@ -11,6 +11,8 @@ from app.db.schema import authorization_audit
 
 logger = logging.getLogger(__name__)
 WRITE_ERRORS = (sa.exc.SQLAlchemyError, OSError, TimeoutError)
+RECOVERABLE_AUDIT_SQLSTATE_PREFIXES = ("22", "23", "42")
+RECOVERABLE_AUDIT_SQLSTATES = frozenset({"P0001"})
 
 
 class AuditUnavailable(Exception):
@@ -65,6 +67,73 @@ def log_access_write_error(event, exc):
         event.get("step_id"),
         type(exc).__name__,
     )
+
+
+def _sqlstate(exc: sa.exc.DBAPIError) -> str | None:
+    orig = getattr(exc, "orig", None)
+    return getattr(orig, "sqlstate", None) or getattr(
+        getattr(orig, "__cause__", None), "sqlstate", None
+    )
+
+
+def _is_recoverable_audit_error(db: AsyncConnection, exc: Exception) -> bool:
+    if not isinstance(exc, sa.exc.DBAPIError):
+        return False
+    if isinstance(
+        exc,
+        (
+            sa.exc.DisconnectionError,
+            sa.exc.OperationalError,
+            sa.exc.InterfaceError,
+            sa.exc.TimeoutError,
+        ),
+    ):
+        return False
+    if exc.connection_invalidated or db.invalidated or db.closed or not db.in_transaction():
+        return False
+    state = _sqlstate(exc)
+    if not state:
+        return False
+    return state in RECOVERABLE_AUDIT_SQLSTATES or state.startswith(
+        RECOVERABLE_AUDIT_SQLSTATE_PREFIXES
+    )
+
+
+async def write_best_effort_events(
+    db: AsyncConnection,
+    actor: Mapping[str, Any],
+    events: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Write a scoped group of best-effort audit rows inside a single savepoint.
+
+    Only recoverable audit-table write failures degrade after confirming the
+    savepoint rollback left the outer transaction usable. Connection loss,
+    deadlocks (40P01), serialization failures (40001), outer transaction
+    invalidation, and cancellation always propagate.
+    """
+    if not events:
+        return True
+    try:
+        async with db.begin_nested():
+            for event in events:
+                await write_event(db, actor, **event)
+        return True
+    except Exception as exc:
+        if not _is_recoverable_audit_error(db, exc):
+            raise
+        await db.scalar(sa.select(1))
+        first = events[0]
+        logger.warning(
+            "Authorization audit degraded action=%s schedule_id=%s run_id=%s "
+            "reason=%s count=%d error_type=%s",
+            first.get("action"),
+            first.get("schedule_id"),
+            first.get("run_id"),
+            first.get("reason"),
+            len(events),
+            type(exc).__name__,
+        )
+        return False
 
 
 async def audit_document_result(

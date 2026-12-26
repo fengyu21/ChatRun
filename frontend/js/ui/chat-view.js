@@ -9,7 +9,7 @@ import { describeRunError, isTerminal, phaseLabel } from "../runs.js?v=15";
 import { formatDuration, formatScheduledTime, truncate } from "./format.js?v=5";
 import { renderMarkdown } from "./markdown.js";
 import { button as fileButton, moreMenu } from "./panel.js?v=3";
-import { proposalLabel } from "./tasks.js?v=8";
+import { proposalLabel } from "./tasks.js?v=9";
 
 const MARKDOWN_INTERVAL_MS = 80;
 

@@ -183,8 +183,8 @@ async def receive(request, workspace, auth, key, size, digest, boundary, total, 
         finally:
             if not published and (created or row is None):
                 try:
-                    await workspace.cleanup.collect_uploads(attempt_id)
+                    await workspace.cleanup.invalidate(attempt_id)
                 except Exception as exc:
                     logging.getLogger(__name__).warning(
-                        "Upload cleanup deferred: %s", type(exc).__name__
+                        "Upload invalidation deferred: %s", type(exc).__name__
                     )

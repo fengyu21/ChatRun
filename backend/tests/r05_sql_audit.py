@@ -13,8 +13,8 @@ from conftest import auth, conversation, database_settings, formal_answer
 from greenlet import getcurrent
 from p0_stream_baseline import CHUNK, StreamingFixture, needs_redis, read_stream
 from r04_fixtures import redis_container as redis_container
-from test_p1_files import live_api
-from test_r02_chat_history import inspect_message, receipt
+from test_chat_history import inspect_message, receipt
+from test_file_upload_http import live_api
 
 
 def call_path():

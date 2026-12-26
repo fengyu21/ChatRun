@@ -6,9 +6,17 @@ import sqlalchemy as sa
 from app.contracts import ModelResponse
 from app.db import quota
 from app.db.schema import execution_parts, files, messages, runs
-from conftest import StubModel, conversation, headers, parse_sse, running_app, submit, wait_run
+from conftest import (
+    StubModel,
+    conversation,
+    headers,
+    persisted_events,
+    running_app,
+    submit,
+    wait_run,
+)
 from report_fixture import start_report
-from test_p2_context import WireModel, output
+from test_context_compaction import WireModel, output
 
 
 async def queued_runs(api, cid):
@@ -31,10 +39,8 @@ async def transcript(client, cid):
     return response.json()["messages"]
 
 
-async def terminal_event(client, run_id):
-    response = await client.get(f"/runs/{run_id}/events", headers=headers())
-    assert response.status_code == 200
-    events = parse_sse(response.text)
+async def terminal_event(store, run_id):
+    events = await persisted_events(store, run_id)
     (finished,) = [event for event in events if event["type"] == "run.finished"]
     assert finished == events[-1]
     return finished["data"]
@@ -65,7 +71,7 @@ async def cancel_queued_with_supplement(tmp_path):
         assert first.json()["message_id"] != pending.json()["message_id"]
         response = await client.post(f"/runs/{rid}/cancel", headers=headers())
         assert response.status_code == 200 and response.json()["state"] == "cancelled"
-        finished = await terminal_event(client, rid)
+        finished = await terminal_event(api.state.store, rid)
         assert finished["state"] == "cancelled"
         return finished, await queued_runs(api, cid), await transcript(client, cid)
 
@@ -93,10 +99,10 @@ async def late_input_handoff(tmp_path):
         finally:
             resume.set()
         assert (await wait_run(client, first_id))["state"] == "succeeded"
-        second_id = (await terminal_event(client, first_id))["followup_run_id"]
+        second_id = (await terminal_event(api.state.store, first_id))["followup_run_id"]
         assert second_id != first_id
         assert (await wait_run(client, second_id))["state"] == "succeeded"
-        assert (await terminal_event(client, second_id))["state"] == "succeeded"
+        assert (await terminal_event(api.state.store, second_id))["state"] == "succeeded"
         assert [row["content"] for row in await transcript(client, cid)] == ["M1", "A1", "M2", "A2"]
         async with api.state.store.engine.connect() as db:
             positions = dict(

@@ -33,9 +33,12 @@ class OpenAIChatModel:
             raise ValueError("OPENAI_BASE_URL must be an HTTP(S) API base without credentials")
         if url.path.rstrip("/").endswith("chat/completions") or url.query or url.fragment:
             raise ValueError("OPENAI_BASE_URL must be the API base, not /chat/completions")
+        self.stream_usage = settings.model_stream_usage
         self.model_name = settings.model_name
-        logger.warning(
-            "No calibrated input tokenizer model=%s fallback=%s", self.model_name, INPUT_ESTIMATOR
+        logger.info(
+            "Input token metering model=%s estimator=%s calibration=online_usage_ema",
+            self.model_name,
+            INPUT_ESTIMATOR,
         )
         self.max_output_chars = settings.max_output_chars
         self.client = AsyncOpenAI(
@@ -62,6 +65,9 @@ class OpenAIChatModel:
             max_tokens=request.config.max_output_tokens,
             **model_input(request),
         )
+
+        if self.stream_usage:
+            options["stream_options"] = {"include_usage": True}
 
         stream = None
         try:

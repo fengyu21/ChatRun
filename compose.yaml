@@ -43,6 +43,11 @@ services:
       - "127.0.0.1:${R11_PORT:-19011}:9000"
     volumes:
       - object-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9000/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 volumes:
   object-data:
   postgres-data:

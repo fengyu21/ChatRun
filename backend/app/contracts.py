@@ -18,6 +18,12 @@ class StrictModel(BaseModel):
 FileId = Annotated[str, Field(min_length=1, max_length=100)]
 
 
+class FileError(Exception):
+    def __init__(self, status, code, message):
+        super().__init__(message)
+        self.status, self.code = status, code
+
+
 class RunError(StrictModel):
     category: Literal["upstream_transient", "upstream_permanent", "tool_error", "limit", "internal"]
     code: str

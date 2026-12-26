@@ -56,14 +56,14 @@ python -m pytest -q -s backend/tests/r05_sql_audit.py
 
 ```sh
 python -m pytest -q -s backend/tests/test_worker_slots.py
-python -m pytest -q -s backend/tests/test_p32_processes.py::test_live_replacement_takes_over_both_slots_while_accepting_other_chats
+python -m pytest -q -s backend/tests/test_worker_processes.py::test_live_replacement_takes_over_both_slots_while_accepting_other_chats
 ```
 
 [槽位测试](backend/tests/test_worker_slots.py) 预先放入 12 个独立会话，每次模型调用异步等待 350 毫秒。
 观察 `BENCH` 行的 `slots` 和 `peak`。本地分别配置 1、2、4 槽，实际进入模型的并发峰值分别是 1、2、4。
 计时覆盖 PostgreSQL 领取和结果提交，宿主机负载会影响吞吐。
 
-[交接测试](backend/tests/test_p32_processes.py) 先让旧进程占满两个槽，再启动替代进程并通知旧进程退出。
+[交接测试](backend/tests/test_worker_processes.py) 先让旧进程占满两个槽，再启动替代进程并通知旧进程退出。
 两条请求均未登记首发。替代进程在原租约自然到期前重新发起两条请求，同时接受另一个会话。
 本地三条 Run 最终均成功。日志中的 `HANDOFF` 计到上游再次收到两条请求，早于最终回复完成。
 
@@ -86,10 +86,10 @@ python -m pytest -q -s backend/tests/test_run_queue_indexes.py
 ## 4. 压缩历史付出了什么代价？
 
 ```sh
-python -m pytest -q -s "backend/tests/test_p2_experiment.py::test_p2_strategy_experiment[offline]"
+python -m pytest -q -s "backend/tests/test_context_strategies.py::test_p2_strategy_experiment[offline]"
 ```
 
-[离线实验](backend/tests/test_p2_experiment.py) 用同一份合成 PDF 测试事实追问和指定页回读。
+[离线实验](backend/tests/test_context_strategies.py) 用同一份合成 PDF 测试事实追问和指定页回读。
 它把窗口设为 9,800，对比完整历史、裁剪和滚动摘要。两种问题下，滚动组各多调用一次摘要模型。
 模拟模型的答案由脚本控制，这组实验只能验证请求组织和调用次数。
 

@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.agent.tools import ToolExecutionContext
 from app.auth import AuthContext
-from app.db import quota
+from app.db import quota, report_repository
 from app.db.execution import interrupted
 from app.db.file_access import MARKDOWN_TYPE
 from app.db.report_repository import Intent, Selection, frozen, report_steps
@@ -19,6 +19,7 @@ from app.db.schema import files, steps
 from app.db.store import Store, new_id, timestamp
 from app.workspace.io import FileError
 from app.workspace.objects import (
+    ConfigurationError,
     Conflict,
     IntegrityError,
     Missing,
@@ -37,6 +38,12 @@ class ReportVerificationPending(Exception):
 
 def unavailable() -> FileError:
     return FileError(503, "report_storage_unavailable", "Report storage is unavailable")
+
+
+def rejected(error: ObjectError) -> FileError:
+    if isinstance(error, IntegrityError):
+        return FileError(422, "report_integrity_failed", "Report failed storage verification")
+    return FileError(403, "report_storage_rejected", "Report storage rejected the operation")
 
 
 class Reports:
@@ -230,7 +237,7 @@ class Reports:
         except (TimeoutError, Unknown):
             raise ReportVerificationPending from None
 
-    async def _matches(self, obj, intent, *, recovering=False):
+    async def _matches(self, obj, intent, *, recovering=False, fresh=False):
         if not self.objects:
             raise unavailable()
         try:
@@ -242,9 +249,14 @@ class Reports:
                 raise
             # The first dispatch records a retryable error before invoking recovery.
             raise unavailable() from None
+        except (ConfigurationError, IntegrityError) as exc:
+            raise rejected(exc) from None
         except ObjectError:
             raise unavailable() from None
-        return info == ObjectInfo(intent.size, intent.digest)
+        matches = info == ObjectInfo(intent.size, intent.digest)
+        if fresh and not matches:
+            raise rejected(IntegrityError())
+        return matches
 
     async def stage_report(
         self, context: ToolExecutionContext, name: str, content: bytes
@@ -261,6 +273,9 @@ class Reports:
         try:
             async with asyncio.timeout(self.probe_timeout):
                 await self.objects.probe()
+        except (ConfigurationError, IntegrityError) as exc:
+            await self._prepare(context, intent, replace=obj)
+            raise rejected(exc) from None
         except (ObjectError, OSError):
             await self._prepare(context, intent, replace=obj)
             raise unavailable() from None
@@ -270,9 +285,12 @@ class Reports:
             candidate = await self._prepare(context, intent)
             if not candidate or candidate[1]["id"] != obj["id"]:
                 raise interrupted() from None
+        except (ConfigurationError, IntegrityError) as exc:
+            # A prior ambiguous transport attempt is surfaced as Unknown by the adapter.
+            raise rejected(exc) from None
         except ObjectError:
             raise unavailable() from None
-        if not await self._matches(obj, intent):
+        if not await self._matches(obj, intent, fresh=True):
             raise unavailable()
         await self._select(context, intent, row, obj)
         return row
@@ -299,18 +317,7 @@ class Reports:
                 raise interrupted() from None
 
     async def publish_locked(self, db: AsyncConnection, row: Record) -> None:
-        updated = await db.scalar(
-            files.update()
-            .where(
-                files.c.id == row["id"],
-                files.c.state == "staged",
-                files.c.step_id == row["step_id"],
-            )
-            .values(state="ready")
-            .returning(files.c.id)
-        )
-        if not updated:
-            raise interrupted()
+        await report_repository.publish_locked(db, row)
 
     async def read_report(self, row: Record) -> str:
         if (

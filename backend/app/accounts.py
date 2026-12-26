@@ -13,20 +13,21 @@ import sqlalchemy as sa
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 
-from app.auth import AuthContext, AuthenticationError, TenantChanged, live_login, login_matches
+from app.auth import (
+    AccountError,
+    AuthContext,
+    AuthenticationError,
+    TenantChanged,
+    live_login,
+    login_matches,
+)
+from app.auth_rate_limit import SharedLoginLimiter, SharedRegistrationLimiter
 from app.db.authorization_audit import request_audit_id, write_request_event
 from app.db.schema import login_credentials, login_sessions, memberships, tenants, users
 from app.db.store import Store, new_id
 
 PASSWORD_HASHER = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=4)
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
-
-
-class AccountError(Exception):
-    def __init__(self, status, message, *, retry_after=None):
-        super().__init__(message)
-        self.status = status
-        self.retry_after = retry_after
 
 
 def normalize_username(value: str) -> str | None:
@@ -160,23 +161,33 @@ class Accounts:
         self.register_hashes = PasswordCapacity(
             settings.auth_register_slots, settings.auth_hash_waiters
         )
-        self.registrations = RegistrationAttempts(
+        self.local_registrations = RegistrationAttempts(
             settings.auth_failure_window,
             settings.auth_register_limit,
             settings.auth_attempt_capacity,
         )
-        self.attempts = LoginAttempts(
+        self.local_attempts = LoginAttempts(
             settings.auth_failure_window,
             settings.auth_account_failures,
             settings.auth_address_failures,
             settings.auth_attempt_capacity,
+        )
+        self.registrations = SharedRegistrationLimiter(
+            store,
+            settings.redis_prefix,
+            self.local_registrations,
+        )
+        self.attempts = SharedLoginLimiter(
+            store,
+            settings.redis_prefix,
+            self.local_attempts,
         )
 
     async def start(self):
         self.unknown_hash = await self.hashes.run(dummy_hash)
 
     async def register(self, username, password, address, request_id=None):
-        self.registrations.reserve(address)
+        await self.registrations.reserve(address)
         name = normalize_username(username)
         if not name or len(password.decode("utf-8")) < 8:
             raise AccountError(422, "Username or password does not meet the registration rules")
@@ -230,7 +241,7 @@ class Accounts:
 
     async def login(self, username, password, address, previous):
         name = normalize_username(username)
-        reservation = self.attempts.reserve(name, address)
+        reservation = await self.attempts.reserve(name, address)
         failure = False
         try:
             async with self.store.engine.connect() as db:
@@ -255,7 +266,7 @@ class Accounts:
                 raise AccountError(401, "Invalid username or password")
         finally:
             if not failure:
-                self.attempts.release(reservation)
+                await self.attempts.release(reservation)
         token = secrets.token_urlsafe(32)
         digest = token_digest(token)
         now = sa.func.clock_timestamp()

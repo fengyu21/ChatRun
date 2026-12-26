@@ -111,23 +111,132 @@ def check_config(settings, port):
     return origin
 
 
-async def create_bucket(settings):
+async def create_bucket(
+    settings,
+    *,
+    total_timeout: float = 15.0,
+    call_timeout: float = 3.0,
+    retry_delay: float = 0.5,
+    client_factory=None,
+):
     from aiobotocore.config import AioConfig
     from aiobotocore.session import get_session
+    from botocore.exceptions import (
+        ClientError,
+        ConnectionClosedError,
+        ConnectTimeoutError,
+        EndpointConnectionError,
+        HTTPClientError,
+        ReadTimeoutError,
+    )
+
+    transient_transport_errors = (
+        EndpointConnectionError,
+        ConnectTimeoutError,
+        ReadTimeoutError,
+        ConnectionClosedError,
+        HTTPClientError,
+        TimeoutError,
+        OSError,
+    )
 
     config = settings.s3
-    async with get_session().create_client(
-        "s3",
-        endpoint_url=config.endpoint,
-        region_name=config.region,
-        aws_access_key_id=config.access_key,
-        aws_secret_access_key=config.secret_key,
-        config=AioConfig(
-            proxies={}, retries={"total_max_attempts": 1}, s3={"addressing_style": "path"}
-        ),
-    ) as client:
-        await client.create_bucket(Bucket=config.bucket)
-        print("已创建本地私有桶。")
+    if config is None:
+        raise RuntimeError("缺少 S3 对象存储配置，无法创建桶。")
+
+    def error_details(exc: ClientError) -> tuple[str, int]:
+        response = exc.response or {}
+        code = str(response.get("Error", {}).get("Code", ""))
+        status = int(response.get("ResponseMetadata", {}).get("HTTPStatusCode") or 0)
+        return code, status
+
+    def is_transient_client_error(exc: ClientError) -> bool:
+        code, status = error_details(exc)
+        return status in {500, 502, 503, 504} or code in {
+            "InternalError",
+            "ServiceUnavailable",
+            "SlowDown",
+            "RequestTimeout",
+        }
+
+    if client_factory is None:
+        def client_factory():
+            return get_session().create_client(
+                "s3",
+                endpoint_url=config.endpoint,
+                region_name=config.region,
+                aws_access_key_id=config.access_key,
+                aws_secret_access_key=config.secret_key,
+                config=AioConfig(
+                    proxies={},
+                    connect_timeout=min(config.connect_timeout, call_timeout),
+                    read_timeout=min(config.read_timeout, call_timeout),
+                    retries={"total_max_attempts": 1},
+                    s3={"addressing_style": "path"},
+                ),
+            )
+
+    deadline = time.monotonic() + total_timeout
+
+    async def call_bounded(coro_fn):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Bucket initialization timed out")
+        async with asyncio.timeout(min(call_timeout, remaining)):
+            return await coro_fn()
+
+    async def sleep_retry() -> None:
+        await asyncio.sleep(min(retry_delay, max(0.0, deadline - time.monotonic())))
+
+    async with client_factory() as client:
+        while True:
+            try:
+                await call_bounded(lambda: client.create_bucket(Bucket=config.bucket))
+                print("已创建本地私有桶。")
+                return
+            except ClientError as exc:
+                code, status = error_details(exc)
+                if code == "BucketAlreadyOwnedByYou":
+                    try:
+                        await call_bounded(lambda: client.head_bucket(Bucket=config.bucket))
+                    except ClientError as head_exc:
+                        head_code, head_status = error_details(head_exc)
+                        if is_transient_client_error(head_exc):
+                            if time.monotonic() >= deadline:
+                                raise RuntimeError(
+                                    "对象存储暂不可用，已有桶校验超时，请检查 s3 容器状态。"
+                                ) from head_exc
+                            await sleep_retry()
+                            continue
+                        raise RuntimeError(
+                            f"已有桶 {config.bucket} 不可访问或归属不匹配"
+                            f"（{head_code or head_status}），已取消操作且未修改已有桶。"
+                        ) from head_exc
+                    except transient_transport_errors as head_exc:
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError(
+                                "对象存储暂不可用，已有桶校验超时，请检查 s3 容器状态。"
+                            ) from head_exc
+                        await sleep_retry()
+                        continue
+                    print("本地私有桶已存在且可访问。")
+                    return
+                if is_transient_client_error(exc):
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(
+                            "对象存储在限定时间内未就绪，建桶失败，请检查 s3 容器日志。"
+                        ) from exc
+                    await sleep_retry()
+                    continue
+                raise RuntimeError(
+                    f"创建本地桶失败（{code or status}），请核对 .env.r1 凭据与桶配置。"
+                ) from exc
+            except transient_transport_errors as exc:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "对象存储在限定时间内未就绪，建桶失败，请检查 s3 容器日志。"
+                    ) from exc
+                await sleep_retry()
 
 
 async def dependencies(settings):

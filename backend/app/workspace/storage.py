@@ -21,7 +21,6 @@ from app.db.file_access import (
     MARKDOWN_TYPE,
     access_denial,
     access_evidence,
-    allows_report_attachments,
     file_access_source,
     readable_file,
 )
@@ -34,7 +33,7 @@ from app.db.store import (
 )
 from app.workspace.attempts import Uploads
 from app.workspace.cleanup import ObjectCleanup
-from app.workspace.io import FileError
+from app.workspace.io import FileError, unavailable
 from app.workspace.objects import ObjectStore, open_objects
 from app.workspace.pdf_files import PdfFiles
 from app.workspace.reports import Reports
@@ -55,6 +54,7 @@ class Workspace:
     def __init__(self, store: Store, settings: Settings, objects: ObjectStore | None = None):
         self.objects = objects
         self.upload_slots = asyncio.Semaphore(settings.upload_slots)
+        self.download_delivery_slots = asyncio.Semaphore(settings.download_delivery_slots)
         self.store = store
         self.settings = settings
         self.pdf = PdfFiles(settings, objects)
@@ -63,6 +63,14 @@ class Workspace:
         self.reports = Reports(
             store, objects, settings.download_timeout, probe_timeout=settings.s3_probe_timeout
         )
+        store.set_report_preflight(self._preflight_reports)
+        store.set_report_publisher(self._publish_report_locked)
+
+    async def _preflight_reports(self, manifest):
+        await self.reports.preflight(manifest)
+
+    async def _publish_report_locked(self, db, row):
+        await self.reports.publish_locked(db, row)
 
     async def run_documents(
         self, run: Mapping[str, Any], *, check_membership: bool = True
@@ -97,12 +105,7 @@ class Workspace:
                         await self.store.require_lease(db, context.require_lease()), auth
                     )
                     await self.store._active_membership(db, auth)
-                    query = access_evidence(
-                        auth,
-                        file_id,
-                        run_id=run["id"],
-                        report_attachments=allows_report_attachments(run),
-                    )
+                    query = access_evidence(auth, file_id, run_id=run["id"])
                 else:
                     query = access_evidence(auth, file_id)
                 row = (await db.execute(query)).mappings().first()
@@ -205,6 +208,19 @@ class Workspace:
             )
         row = self.store._resource(row)
         return file_summary(row) | {"access": row["access"]}
+
+    @asynccontextmanager
+    async def delivery_slot(self, wait_seconds: float | None = None) -> AsyncIterator[None]:
+        wait = self.settings.download_delivery_wait if wait_seconds is None else wait_seconds
+        try:
+            async with asyncio.timeout(wait):
+                await self.download_delivery_slots.acquire()
+        except TimeoutError:
+            raise unavailable() from None
+        try:
+            yield
+        finally:
+            self.download_delivery_slots.release()
 
     async def download(
         self, auth: AuthContext, file_id: str, request_id: str | None = None

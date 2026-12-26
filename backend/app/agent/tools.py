@@ -8,7 +8,7 @@ from typing import Any, Protocol
 from pydantic import BaseModel, ValidationError
 
 from app.agent.context_budget import omitted_tool_result
-from app.agent.model_wire import tool_message_bytes
+from app.agent.model_wire import estimate_tool_message_tokens
 from app.contracts import ExecutionError, ToolCall, ToolResult, ToolSchema, failure
 from app.db.run_lease import LeaseLost, RunLease
 
@@ -29,6 +29,7 @@ class ToolExecutionContext:
     memory_versions: dict[str, int] = field(default_factory=dict)
     memory_write_allowed: bool = False
     input_meter_version: int | None = None
+    calibration_scale: float = 1.0
     result_wire_limit: int | None = None
 
     def require_lease(self) -> RunLease:
@@ -107,9 +108,9 @@ class ToolRegistry:
             for tool in self._tools.values()
         ]
 
-    def receipt_reserve(self, call: ToolCall):
+    def receipt_reserve(self, call: ToolCall, *, scale: float = 1.0):
         envelope = ToolResult(tool_call_id=call.id, name=call.name, result={})
-        minimum = tool_message_bytes(omitted_tool_result(envelope))
+        minimum = estimate_tool_message_tokens(omitted_tool_result(envelope), scale=scale)
         tool = self._tools.get(call.name)
         if tool is None or tool.required_receipt is None:
             return minimum
@@ -118,7 +119,7 @@ class ToolRegistry:
         except ExecutionError:
             return minimum
         envelope.result = tool.required_receipt(arguments)
-        return max(minimum, tool_message_bytes(envelope))
+        return max(minimum, estimate_tool_message_tokens(envelope, scale=scale))
 
     async def dispatch(
         self, name: str, arguments: dict, context: ToolExecutionContext

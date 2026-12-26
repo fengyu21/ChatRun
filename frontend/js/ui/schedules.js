@@ -1,6 +1,7 @@
 import { MAX_ATTACHMENTS, newOperationKey } from "../files.js";
 import { shortId } from "./format.js?v=5";
 import { element, setStatus } from "./panel.js?v=3";
+import { isWorkspaceAttachment } from "./task-attachments.js";
 
 const COMMON_TIME_ZONES = new Map([
   ["Asia/Shanghai", "北京时间（上海）"],
@@ -177,7 +178,7 @@ export function createSchedules({ api, onRuns, onChange }) {
     fetchingFiles = request;
     setStatus(fileStatus, "正在读取工作区文件…");
     try {
-      const files = (await api.listFiles({ signal: request.signal })).filter((file) => file.kind === "upload");
+      const files = (await api.listFiles({ signal: request.signal })).filter(isWorkspaceAttachment);
       if (request.signal.aborted) return;
       const checked = new Set([...choices.querySelectorAll("input:checked")].map((input) => input.value));
       choices.replaceChildren(...files.map((file) => {
@@ -191,7 +192,7 @@ export function createSchedules({ api, onRuns, onChange }) {
         return label;
       }));
       updateForm();
-      setStatus(fileStatus, files.length ? "" : "工作区里还没有 PDF。");
+      setStatus(fileStatus, files.length ? "" : "工作区里还没有可附加的文件。");
     } catch (error) {
       if (!request.signal.aborted) setStatus(fileStatus, error.message, true);
     }

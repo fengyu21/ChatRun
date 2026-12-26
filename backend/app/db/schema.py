@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.contracts import DEFAULT_FILE_QUOTA_BYTES
 
-SCHEMA_REVISION = "0026_report_objects"
+SCHEMA_REVISION = "0027_scheduler_quota"
 metadata = sa.MetaData()
 history_sequence = sa.Sequence("messages_history_seq", metadata=metadata, cache=1)
 RUN_TRIGGERS = "trigger IN ('message','schedule','task','rerun')"
@@ -616,6 +616,15 @@ tasks = sa.Table(
     ),
 )
 task_files = _file_refs("task_files", tasks)
+schedule_scan_cursor = sa.Table(
+    "schedule_scan_cursor",
+    metadata,
+    sa.Column("singleton", sa.Boolean, primary_key=True),
+    sa.Column("after_time", sa.DateTime(timezone=True)),
+    sa.Column("after_id", sa.Text),
+    sa.CheckConstraint("singleton AND (after_time IS NULL) = (after_id IS NULL)"),
+)
+
 schedules = sa.Table(
     "schedules",
     metadata,
@@ -884,9 +893,7 @@ sa.Index(
 sa.Index("memory_receipts_run_idx", memory_receipts.c.run_id)
 
 
-def database_engine(
-    database_url: str, schema: str = "public", *, quota_bytes: int = DEFAULT_FILE_QUOTA_BYTES
-):
+def _asyncpg_url(database_url: str, schema: str):
     if not database_url:
         raise ValueError("DATABASE_URL is required")
     url = sa.make_url(database_url)
@@ -896,6 +903,13 @@ def database_engine(
         raise ValueError("DATABASE_URL must use PostgreSQL with asyncpg")
     if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", schema):
         raise ValueError("Invalid database schema name")
+    return url
+
+
+def database_engine(
+    database_url: str, schema: str = "public", *, quota_bytes: int = DEFAULT_FILE_QUOTA_BYTES
+):
+    url = _asyncpg_url(database_url, schema)
     return create_async_engine(
         url,
         pool_pre_ping=True,
@@ -908,5 +922,23 @@ def database_engine(
             "command_timeout": 10,
             # The membership INSERT trigger snapshots the configured limit once per owner.
             "server_settings": {"search_path": schema, "chatrun.quota_bytes": str(quota_bytes)},
+        },
+    )
+
+
+def scheduler_lock_engine(
+    database_url: str, schema: str = "public", *, timeout: float = 10
+):
+    """Dedicated NullPool AUTOCOMMIT engine for session-scoped scheduler advisory locks."""
+    url = _asyncpg_url(database_url, schema)
+    return create_async_engine(
+        url,
+        poolclass=sa.pool.NullPool,
+        isolation_level="AUTOCOMMIT",
+        hide_parameters=True,
+        connect_args={
+            "timeout": timeout,
+            "command_timeout": timeout,
+            "server_settings": {"search_path": schema},
         },
     )

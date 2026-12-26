@@ -3,14 +3,10 @@ from contextlib import suppress
 
 from anyio import to_thread
 
+from app.contracts import FileError as FileError
+
 MAX_UPLOAD = 10_000_000
 MAX_MULTIPART = MAX_UPLOAD + 16_384
-
-
-class FileError(Exception):
-    def __init__(self, status, code, message):
-        super().__init__(message)
-        self.status, self.code = status, code
 
 
 def unavailable() -> FileError:

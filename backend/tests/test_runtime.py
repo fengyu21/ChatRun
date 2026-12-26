@@ -4,25 +4,25 @@ import pytest
 import sqlalchemy as sa
 from app.agent.web_search import SearchHit, SearchResult
 from app.contracts import ModelDelta, ModelResponse, ToolCall, failure
-from app.events import event_stream
-from app.redis_streams import StreamWriter
+from app.streaming.redis_streams import StreamWriter
 from conftest import (
     FakeWebSearch,
     StubModel,
     auth,
     conversation,
+    database_settings,
     formal_answer,
     headers,
-    parse_sse,
+    persisted_events,
     running_app,
     submit,
     wait_run,
 )
 from r04_fixtures import redis_container as redis_container
 from r04_fixtures import redis_settings, requires_redis
-from test_p1_files import live_api
-from test_r02_chat_history import inspect_message, receipt
-from test_r04_conversation_sse import receive, until
+from test_chat_history import inspect_message, receipt
+from test_conversation_sse import receive, until
+from test_file_upload_http import live_api
 
 
 @requires_redis
@@ -200,23 +200,32 @@ async def test_stream_reader_disconnect_does_not_cancel_runtime(tmp_path):
             await release.wait()
             return await super().search(query)
 
-    async with running_app(tmp_path / "db", model=StubModel(), search=GatedSearch()) as (
-        api,
-        client,
-    ):
-        conv = await conversation(client)
-        run_id = (await submit(client, conv)).json()["run_id"]
-        await asyncio.wait_for(started.wait(), 2)
-        reader = event_stream(api.state.store, auth(), run_id, 0, api.state.settings)
-        first = parse_sse(await anext(reader))[0]
-        await reader.aclose()  # disconnect the consumer while the tool is still running
-        assert (await api.state.store.get_run(auth(), run_id))["state"] == "running"
-        release.set()
+    async with live_api(
+        await database_settings(tmp_path / "db"), model=StubModel(), search=GatedSearch()
+    ) as (api, client):
+        try:
+            conv = await conversation(client)
+            run_id = (await submit(client, conv)).json()["run_id"]
+            await asyncio.wait_for(started.wait(), 2)
+            path = f"/conversations/{conv}/stream?stream_version=2"
+            async with client.stream("GET", path, headers=headers()) as response:
+                first = await anext(receive(response))
+                assert first["type"] == "conversation.snapshot"
+                assert first["data"]["stream_run_id"] == run_id
+            # Consumer disconnected while the tool is still running.
+            assert (await api.state.store.get_run(auth(), run_id))["state"] == "running"
+        finally:
+            release.set()
         assert (await wait_run(client, run_id))["state"] == "succeeded"
-        resumed = await client.get(f"/runs/{run_id}/events?after={first['seq']}", headers=headers())
-        events = parse_sse(resumed.text)
-        assert events and all(e["seq"] > first["seq"] for e in events)
+        async with client.stream("GET", path, headers=headers()) as reconnected:
+            snapshot = await anext(receive(reconnected))
+            assert snapshot["type"] == "conversation.snapshot"
+            assert snapshot["data"]["latest_finished_run_id"] == run_id
+        events = await persisted_events(api.state.store, run_id)
+        assert events[-1]["type"] == "run.finished"
         assert events[-1]["data"]["state"] == "succeeded"
+        answer = await formal_answer(client, conv, run_id, events)
+        assert answer["id"] == snapshot["data"]["latest_message_id"]
 
 
 async def test_untrusted_search_text_stays_reference_data(tmp_path):

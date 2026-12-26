@@ -13,13 +13,13 @@ import { isTerminal } from "./runs.js?v=15";
 import { createSession } from "./session.js?v=24";
 import { createAuthView } from "./ui/auth-view.js";
 import { createTeamsView } from "./ui/teams.js";
-import { createChatView } from "./ui/chat-view.js?v=17";
+import { createChatView } from "./ui/chat-view.js?v=18";
 import { createComposer } from "./ui/composer.js?v=10";
 import { createDebugPanel } from "./ui/debug-panel.js?v=11";
 import { createSidebar } from "./ui/sidebar.js?v=7";
 import { createWorkspace } from "./ui/workspace.js?v=5";
-import { createSchedules } from "./ui/schedules.js?v=10";
-import { createTasks } from "./ui/tasks.js?v=8";
+import { createSchedules } from "./ui/schedules.js?v=11";
+import { createTasks } from "./ui/tasks.js?v=9";
 
 const keys = storageKeys(config);
 const storage = createStorage({

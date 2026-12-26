@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import httpx
 import pytest
-from app.agent.model_wire import INPUT_METER_VERSION, tool_message_bytes
+from app.agent.model_wire import INPUT_METER_VERSION, estimate_tool_message_tokens
 from app.agent.tools import ToolExecutionContext, ToolRegistry
 from app.agent.web_search import TavilyWebSearch, register_web_search
 from app.api import create_app
@@ -99,7 +99,7 @@ async def test_web_search_truncates_to_serialized_result_budget(max_chars, resul
     assert payload["truncated"] is True
     assert len(json.dumps(payload, ensure_ascii=False)) <= max_chars
     if result_budget is not None:
-        assert tool_message_bytes(tool_result) <= result_budget
+        assert estimate_tool_message_tokens(tool_result) <= result_budget
         first = payload["hits"][0]
         assert first["url"] == rows[0]["url"]
         assert 0 < len(first["snippet"]) < len(snippet)

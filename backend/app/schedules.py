@@ -9,11 +9,16 @@ from pydantic import AfterValidator, Field, model_validator
 from app.auth import AuthContext, AuthenticationError
 from app.contracts import FileId, StrictModel
 from app.db import file_repository as attachments_db
-from app.db.authorization_audit import write_event
-from app.db.file_access import PDF_TYPE
-from app.db.schema import deleted_schedule_keys, runs, schedules, task_files, tasks
+from app.db.authorization_audit import write_best_effort_events
+from app.db.schema import (
+    deleted_schedule_keys,
+    runs,
+    schedule_scan_cursor,
+    schedules,
+    task_files,
+    tasks,
+)
 from app.db.store import (
-    AttachmentUnavailable,
     IdempotencyConflict,
     ResourceNotFound,
     encode,
@@ -110,8 +115,13 @@ def weekly_occurrence(row, now, *, future):
 
 
 class ScheduleStore:
-    def __init__(self, store, clock=utc_now):
+    def __init__(self, store, clock=None):
         self.store, self.clock = store, clock
+
+    async def now(self, db):
+        if self.clock is not None:
+            return self.clock()
+        return await db.scalar(sa.select(sa.func.clock_timestamp()))
 
     async def create(self, auth, body, key):
         request = body.model_dump()
@@ -147,14 +157,18 @@ class ScheduleStore:
                     raise IdempotencyConflict()
                 return await self._details(db, existing), False
             await attachments_db.resolve_files(db, auth, request["attachment_ids"])
-            now = self.clock()
+            now = await self.now(db)
             owner = dict(
                 tenant_id=auth.tenant_id, user_id=auth.user_id, conversation_id=body.conversation_id
             )
             task_id = new_id("task")
             await db.execute(
                 tasks.insert().values(
-                    **owner, id=task_id, instruction=body.instruction, created_at=iso_utc(now)
+                    **owner,
+                    id=task_id,
+                    instruction=body.instruction,
+                    attachment_ids=request["attachment_ids"],
+                    created_at=iso_utc(now),
                 )
             )
             await attachments_db.snapshot_files(
@@ -221,7 +235,9 @@ class ScheduleStore:
             if disable and row["enabled"]:
                 changes.update(enabled=False, next_run_at=None, disabled_reason="user_disabled")
             elif changes and row["enabled"]:
-                changes["next_run_at"] = weekly_occurrence(row | changes, self.clock(), future=True)
+                changes["next_run_at"] = weekly_occurrence(
+                    row | changes, await self.now(db), future=True
+                )
             if changes:
                 await db.execute(
                     schedules.update().where(schedules.c.id == schedule_id).values(**changes)
@@ -254,46 +270,40 @@ class ScheduleStore:
                 )
 
     @staticmethod
-    async def _disable(db, row, reason, file_ids=()):
+    async def _disable(db, row, reason):
         schedule_id = row["id"]
         await db.execute(
             schedules.update()
             .where(schedules.c.id == schedule_id)
             .values(enabled=False, next_run_at=None, disabled_reason=reason)
         )
-        for resource_id in file_ids or (schedule_id,):
-            await write_event(
-                db,
-                row,
+        events = [
+            dict(
                 action="schedule_disabled",
-                resource_type="file" if file_ids else "schedule",
-                resource_id=resource_id,
+                resource_type="schedule",
+                resource_id=schedule_id,
                 result="disabled",
                 reason=reason,
                 schedule_id=schedule_id,
             )
-
-    @staticmethod
-    async def _attachment_ids(db, task_id):
-        return list(
-            (
-                await db.execute(
-                    sa.select(task_files.c.file_id)
-                    .where(task_files.c.task_id == task_id)
-                    .order_by(task_files.c.file_id)
-                )
-            ).scalars()
-        )
+        ]
+        await write_best_effort_events(db, row, events)
 
     async def attachment_ids(self, db, task):
         # 新任务保留用户确认的文件 ID，文件删除后仍能检测到授权失效。
         if task["attachment_ids"] is not None:
             return task["attachment_ids"]
-        return await self._attachment_ids(db, task["id"])
+        # A concurrent detach can have preserved the IDs since the task was loaded.
+        selection = sa.func.coalesce(
+            tasks.c.attachment_ids, attachments_db.legacy_task_attachment_ids()
+        )
+        return await db.scalar(sa.select(selection).where(tasks.c.id == task["id"])) or []
 
     async def _details(self, db, row):
-        instruction = await db.scalar(
-            sa.select(tasks.c.instruction).where(tasks.c.id == row["task_id"])
+        task = (
+            (await db.execute(sa.select(tasks).where(tasks.c.id == row["task_id"])))
+            .mappings()
+            .one()
         )
         latest = (
             (
@@ -308,8 +318,8 @@ class ScheduleStore:
             .first()
         )
         return schedule_summary(row) | {
-            "instruction": instruction,
-            "attachment_ids": await self._attachment_ids(db, row["task_id"]),
+            "instruction": task["instruction"],
+            "attachment_ids": await self.attachment_ids(db, task),
             "latest_run": (
                 dict(latest) | {"scheduled_for": iso_utc(latest["scheduled_for"])}
                 if latest
@@ -317,7 +327,24 @@ class ScheduleStore:
             ),
         }
 
-    async def due_candidates(self, now, *, limit, after=None):
+    async def scan_page(self, limit):
+        # The advisory lock serializes scans. This cursor only guides pagination.
+        # Actual claiming rechecks the locked schedule in its own transaction.
+        cursor = schedule_scan_cursor
+        async with self.store.engine.begin() as db:
+            stamp = sa.func.clock_timestamp() if self.clock is None else sa.literal(self.clock())
+            now, at, sid = (
+                await db.execute(sa.select(stamp, cursor.c.after_time, cursor.c.after_id))
+            ).one()
+            after = (at, sid) if at is not None else None
+            rows = (await db.execute(self._due_query(now, limit, after))).all()
+            if len(rows) == limit or after is not None:
+                next_at, next_id = rows[-1] if len(rows) == limit else (None, None)
+                await db.execute(cursor.update().values(after_time=next_at, after_id=next_id))
+            return now, rows
+
+    @staticmethod
+    def _due_query(now, limit, after):
         query = (
             sa.select(schedules.c.next_run_at, schedules.c.id)
             .where(schedules.c.enabled, schedules.c.next_run_at <= now)
@@ -327,8 +354,11 @@ class ScheduleStore:
         if after is not None:
             key = sa.tuple_(schedules.c.next_run_at, schedules.c.id)
             query = query.where(key > sa.tuple_(*after))
+        return query
+
+    async def due_candidates(self, now, *, limit, after=None):
         async with self.store.engine.connect() as db:
-            return (await db.execute(query)).all()
+            return (await db.execute(self._due_query(now, limit, after))).all()
 
     async def claim_due(self, schedule_id, now):
         async with self.store.transaction() as db:
@@ -361,16 +391,7 @@ class ScheduleStore:
                 .mappings()
                 .one()
             )
-            try:
-                explicit = await self.attachment_ids(db, task)
-                attachments = await attachments_db.resolve_files(db, auth, explicit)
-            except AttachmentUnavailable as exc:
-                await self._disable(db, row, "resource_unavailable", exc.file_ids)
-                return None
-            unsupported = [file["id"] for file in attachments if file["media_type"] != PDF_TYPE]
-            if task["attachment_ids"] is not None and unsupported:
-                await self._disable(db, row, "unsupported_attachment", unsupported)
-                return None
+            explicit = await self.attachment_ids(db, task)
 
             scheduled_for = weekly_occurrence(row, now, future=False)
             upcoming = weekly_occurrence(row, now, future=True)

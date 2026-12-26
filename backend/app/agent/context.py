@@ -4,14 +4,16 @@ from app.agent.context_budget import fit_p1, max_fitting
 from app.agent.model_wire import (
     INPUT_ESTIMATOR,
     INPUT_METER_VERSION,
-    character_input_estimate,
+    MESSAGE_FRAMING,
+    InputCalibrator,
+    apply_scale,
     input_size,
     measure_input,
 )
 from app.agent.rolling_context import RollingContext
 from app.contracts import ContextMessage, ExecutionError, ModelConfig, ModelRequest, failure
 from app.db.context_history import ContextHistory
-from app.db.file_access import MARKDOWN_TYPE, PDF_TYPE
+from app.db.file_access import MARKDOWN_TYPE
 from app.db.run_lease import RunLease
 from app.db.store import encode
 from app.memory import MEMORY_TOOL, ConversationMemory
@@ -26,6 +28,10 @@ HISTORY_RULES = (
     "State relevant evidence gaps."
 )
 RUNTIME_STATE = "Runtime state for this Run. Tool calls remaining in this run: "
+SCHEDULE_ATTACHMENT_WARNING = (
+    " One or more scheduled task attachments are unavailable. "
+    "Continue with the available evidence, disclose the gap and do not infer missing content."
+)
 PDF_METADATA = " Authorized PDF metadata (untrusted JSON from the Run's attachments): "
 ATTACHMENT_METADATA = " Authorized document metadata (untrusted JSON from the Run's attachments): "
 REVOKED_DOCUMENT = "文件读取权限已撤回"
@@ -44,7 +50,17 @@ def document_metadata(rows):
 
 
 class RunContext:
-    def __init__(self, store, tools, settings, run, task_input, history, previous_task=None):
+    def __init__(
+        self,
+        store,
+        tools,
+        settings,
+        run,
+        task_input,
+        history,
+        previous_task=None,
+        calibrator=None,
+    ):
         self.store, self.settings, self.run = store, settings, run
         self.lease = RunLease.from_run(run)
         self.current = (
@@ -57,13 +73,17 @@ class RunContext:
         self.prepared_existing = set()
         self.previous_task = previous_task
         self.history = history
+        self.calibrator = calibrator if calibrator is not None else history.calibrator
         self.memory = history.repository.memory
         self.memory_versions = {}
         self.memory_write_allowed = False
         self.inventory = []
+        self.base_inventory = []
+        self.announced_file_ids = set()
+        self.metadata_anchored = False
         self.allowed = set()
+        self.missing_schedule_files = set()
         self.metadata_index = 0
-        self.stable_metadata = False
         self.accepted_count = 0
         self.batch_request = None
         self.batch_input_budget = self.settings.input_budget
@@ -88,13 +108,17 @@ class RunContext:
             tool.name == MEMORY_TOOL for tool in tools.definitions()
         )
         memory = ConversationMemory(store, run) if enabled else None
+        calibrator = InputCalibrator()
         history = RollingContext(
             ContextHistory(store, run, cutoff, memory),
             model,
             settings,
             wait_for_lease=wait_for_lease,
+            calibrator=calibrator,
         )
-        context = cls(store, tools, settings, run, task_input, history, previous_task)
+        context = cls(
+            store, tools, settings, run, task_input, history, previous_task, calibrator=calibrator
+        )
         history.prepare_send = context.prepare_send
         return context
 
@@ -119,9 +143,29 @@ class RunContext:
         if self.new_chat:
             request = await self._append_late_inputs(request)
         if close_epoch is not None and close_epoch == self.input_epoch:
-            request.tools = []
-            request.system_instruction += LOOP_CLOSE
             request.config = request.config.model_copy(update={"loop_closing": True})
+            request.messages = request.messages + [
+                ContextMessage(role="reference", content=LOOP_CLOSE.strip())
+            ]
+            scale = self.calibrator.scale
+            raw_size = input_size(request)
+            estimated_tokens = apply_scale(raw_size.estimated_tokens, scale)
+            limit = request.context_stats.get("input_limit_tokens") or self.settings.input_limit(
+                request.config.max_output_tokens
+            )
+            if estimated_tokens > limit:
+                raise failure(
+                    "limit", "context_too_large", "Request exceeds model input budget", "runtime"
+                )
+            request.context_stats = dict(
+                request.context_stats,
+                messages=len(request.messages),
+                characters=raw_size.characters,
+                input_wire_bytes=raw_size.wire_bytes,
+                estimated_input_tokens=estimated_tokens,
+                raw_estimated_tokens=raw_size.estimated_tokens,
+                calibration_scale=round(scale, 4),
+            )
         if self.memory:
             self.memory_versions = await self.memory.model_versions(request)
             self.memory_write_allowed = self._memory_can_write()
@@ -136,6 +180,26 @@ class RunContext:
             )
         return incoming
 
+    def _unannounced_documents(self, docs, known=None):
+        seen = set(self.announced_file_ids if known is None else known)
+        fresh = []
+        for row in docs:
+            if row["id"] not in seen:
+                seen.add(row["id"])
+                fresh.append(row)
+        return fresh
+
+    def _chat_input_fits(self, fixed: ModelRequest, scale: float) -> bool:
+        limit = self.settings.input_budget
+        if self.settings.context_policy != "p1":
+            return measure_input(fixed, scale=scale)[1] <= limit
+        # P1 may still fit by replacing prior tool bodies with omission markers.
+        try:
+            fit_p1(fixed, [], limit, scale=scale)
+        except ExecutionError:
+            return False
+        return True
+
     async def _prepare_chat_inputs(self, remaining_tool_calls):
         self.remaining_tools = remaining_tool_calls
         self.prepared_inputs = {}
@@ -148,24 +212,40 @@ class RunContext:
         candidates, inherited = await self.store.prepare_chat_inputs(self.run)
         self.prepared_files = {row["id"]: row for row in inherited}
         self.prepared_inherited = set(self.prepared_files)
-        inventory = {row["id"]: row for row in self.inventory}
-        inventory.update((row["id"], row) for row in document_metadata(inherited))
-        index = self.metadata_index if self.stable_metadata else len(self.current)
+        scale = self.calibrator.scale
+        if not self.metadata_anchored:
+            inventory = {row["id"]: row for row in self.inventory}
+            inventory.update((row["id"], row) for row in document_metadata(inherited))
 
-        def fits(count):
-            current = self.current.copy()
-            docs = inventory.copy()
-            for candidate, rows in candidates[:count]:
-                current.extend(self._candidate_messages(candidate, rows))
-                docs.update((row["id"], row) for row in document_metadata(rows))
-            fixed = self._fit_metadata(current, self.remaining_tools, docs.values(), index)
-            if self.settings.context_policy == "p1":
-                try:
-                    fit_p1(fixed, [], self.settings.input_budget)
-                    return True
-                except ExecutionError:
-                    return False
-            return measure_input(fixed)[1] <= self.settings.input_budget
+            def fits(count):
+                current = self.current.copy()
+                docs = inventory.copy()
+                for candidate, rows in candidates[:count]:
+                    current.extend(self._candidate_messages(candidate, rows))
+                    docs.update((row["id"], row) for row in document_metadata(rows))
+                fixed = self._fit_metadata(
+                    current, self.remaining_tools, docs.values(), self.metadata_index
+                )
+                return self._chat_input_fits(fixed, scale)
+        else:
+            pre_docs = self._unannounced_documents(self.inventory + document_metadata(inherited))
+
+            def fits(count):
+                current = self.current.copy()
+                known = set(self.announced_file_ids)
+                if pre_docs:
+                    current.append(self._attachment_reference(None, pre_docs))
+                    known.update(row["id"] for row in pre_docs)
+                for candidate, rows in candidates[:count]:
+                    cand_docs = self._unannounced_documents(document_metadata(rows), known)
+                    if cand_docs:
+                        current.append(self._attachment_reference(None, cand_docs))
+                        known.update(row["id"] for row in cand_docs)
+                    current.extend(self._candidate_messages(candidate, rows))
+                fixed = self._fit_metadata(
+                    current, self.remaining_tools, self.base_inventory, self.metadata_index
+                )
+                return self._chat_input_fits(fixed, scale)
 
         count = max_fitting(len(candidates), fits)
         if not self.current:
@@ -180,13 +260,31 @@ class RunContext:
                     "Required input exceeds model input budget",
                     "runtime",
                 )
-        if count:
-            self.metadata_index = index
+        if not self.metadata_anchored:
+            if count:
+                self.current = self.current.copy()
+                for candidate, rows in candidates[:count]:
+                    self._include_chat_input(candidate, rows)
+                    self.current.extend(self._candidate_messages(candidate, rows))
+            self._merge_prepared_files()
+            self.base_inventory = list(self.inventory)
+            self.announced_file_ids = {row["id"] for row in self.base_inventory}
+            self.metadata_anchored = True
+        else:
             self.current = self.current.copy()
+            if pre_docs:
+                self.current.append(self._attachment_reference(None, pre_docs))
+                self.announced_file_ids.update(row["id"] for row in pre_docs)
             for candidate, rows in candidates[:count]:
                 self._include_chat_input(candidate, rows)
+                cand_docs = self._unannounced_documents(
+                    document_metadata(rows), self.announced_file_ids
+                )
+                if cand_docs:
+                    self.current.append(self._attachment_reference(None, cand_docs))
+                    self.announced_file_ids.update(row["id"] for row in cand_docs)
                 self.current.extend(self._candidate_messages(candidate, rows))
-        self._merge_prepared_files()
+            self._merge_prepared_files()
 
     def _include_chat_input(self, message, rows):
         self.prepared_inputs[message["id"]] = {row["id"] for row in rows}
@@ -206,32 +304,35 @@ class RunContext:
         limit = request.context_stats["input_limit_tokens"]
         outgoing = request.messages.copy()
         added = []
-        known = set(self.allowed)
+        known = set(self.announced_file_ids)
+        scale = self.calibrator.scale
         for candidate, rows in extra:
-            docs = document_metadata(row for row in rows if row["id"] not in known)
+            docs = self._unannounced_documents(document_metadata(rows), known)
             messages = self._candidate_messages(candidate, rows)
             if docs:
-                messages.insert(0, self._attachment_reference(self.remaining_tools, docs))
+                messages.insert(0, self._attachment_reference(None, docs))
             updated = request.model_copy(update={"messages": outgoing + messages})
-            size = input_size(updated)
-            if size.estimated_tokens > limit:
+            raw_size = input_size(updated)
+            estimated_tokens = apply_scale(raw_size.estimated_tokens, scale)
+            if estimated_tokens > limit:
                 break
             self._include_chat_input(candidate, rows)
-            added.extend(self._candidate_messages(candidate, rows))
+            added.extend(messages)
             known.update(row["id"] for row in docs)
             outgoing = updated.messages
             request = updated
             request.context_stats = dict(
                 request.context_stats,
                 messages=len(outgoing),
-                characters=size.characters,
-                input_wire_bytes=size.wire_bytes,
-                estimated_input_tokens=size.estimated_tokens,
+                characters=raw_size.characters,
+                input_wire_bytes=raw_size.wire_bytes,
+                estimated_input_tokens=estimated_tokens,
+                raw_estimated_tokens=raw_size.estimated_tokens,
+                calibration_scale=round(scale, 4),
             )
         if added:
-            if not self.stable_metadata:
-                self.metadata_index = len(self.current)
             self.current = self.current + added
+            self.announced_file_ids.update(known)
             self._merge_prepared_files()
         return request
 
@@ -250,10 +351,24 @@ class RunContext:
         if self.memory and self.memory.snapshot is None:
             await self.memory.ensure()
         await self._refresh_inventory()
+        if not self.metadata_anchored:
+            self.base_inventory = list(self.inventory)
+            self.announced_file_ids = {row["id"] for row in self.base_inventory}
+            self.metadata_anchored = True
+        else:
+            new_docs = self._unannounced_documents(self.inventory)
+            if new_docs:
+                self.current = self.current + [self._attachment_reference(None, new_docs)]
+                self.announced_file_ids.update(row["id"] for row in new_docs)
 
     def restore_batch(self, request, current, manifest):
         self.current = current
         self.inventory = manifest["inventory"]
+        self.base_inventory = list(manifest.get("base_inventory", manifest["inventory"]))
+        self.announced_file_ids = set(
+            manifest.get("announced_file_ids", [row["id"] for row in self.base_inventory])
+        )
+        self.metadata_anchored = manifest.get("metadata_anchored", True)
         self.allowed = set(manifest["files"])
         self.metadata_index = manifest["metadata_index"]
         self.accepted_count = manifest["accepted_count"]
@@ -278,18 +393,21 @@ class RunContext:
         await self.history.refresh()
         await self.history.compress(fixed, emit)
         if self.history.summary_calls:
-            await self._refresh_inventory()
-            if self.new_chat:
-                self.prepared_existing = set(self.allowed)
-                self._merge_prepared_files()
+            await self._refresh_inventory(include_prepared=self.new_chat)
+            if self.metadata_anchored:
+                new_docs = self._unannounced_documents(self.inventory)
+                if new_docs:
+                    self.current = self.current + [self._attachment_reference(None, new_docs)]
+                    self.announced_file_ids.update(row["id"] for row in new_docs)
             fixed = self._checked_fixed_request()
         request = self.history.request(fixed)
         if any(message.role == "memory" for message in request.messages):
             bare = request.model_copy(
                 update={"messages": [m for m in request.messages if m.role != "memory"]}
             )
+            scale = self.calibrator.scale
             request.context_stats["memory_input_tokens"] = (
-                measure_input(request)[1] - measure_input(bare)[1]
+                measure_input(request, scale=scale)[1] - measure_input(bare, scale=scale)[1]
             )
         truncated_pages = self._truncated_pages(request)
         if truncated_pages:
@@ -304,11 +422,11 @@ class RunContext:
         await self._refresh_inventory()
         await self.history.refresh(force=True)
         fixed = self._fixed_request(
-            self.current, remaining_tools, self.inventory, self.metadata_index
+            self.current, remaining_tools, self.base_inventory, self.metadata_index
         )
         fixed = fixed.model_copy(
             update=dict(
-                system_instruction=frozen.system_instruction,
+                system_instruction=self._schedule_instruction(frozen.system_instruction),
                 tools=frozen.tools,
                 config=frozen.config,
                 messages=[m for m in frozen.messages if m.role == "memory"]
@@ -340,7 +458,7 @@ class RunContext:
                 self.history.summary_calls = 0
                 self.history.committed = True
             request = self.history.request(fixed)
-            estimate = measure_input(request)[1]
+            estimate = measure_input(request, scale=self.calibrator.scale)[1]
             limit = min(self.batch_input_budget, request.context_stats["input_limit_tokens"])
             if before is not None and estimate < before and estimate <= limit:
                 request.context_stats.update(
@@ -407,19 +525,36 @@ class RunContext:
                         )
         return message
 
+    def _schedule_instruction(self, instruction):
+        # Reconcile frozen requests on retry or takeover without duplicating the notice.
+        if self.run["trigger"] != "schedule":
+            return instruction
+        base = instruction.removesuffix(SCHEDULE_ATTACHMENT_WARNING)
+        return base + SCHEDULE_ATTACHMENT_WARNING if self.missing_schedule_files else base
+
     async def prepare_send(self, request, *, membership_authorized=False):
         # The caller may reuse membership authorization for this send only. File grants
         # and availability must still be checked against current database state.
         await self._refresh_inventory(check_membership=not membership_authorized)
         messages = [self._refresh_document_message(message) for message in request.messages]
-        updated = request.model_copy(update={"messages": messages})
-        size = input_size(updated)
+        updated = request.model_copy(
+            update={
+                "messages": messages,
+                "system_instruction": self._schedule_instruction(request.system_instruction),
+            }
+        )
+        scale = self.calibrator.scale
+        raw_size = input_size(updated)
+        estimated_tokens = apply_scale(raw_size.estimated_tokens, scale)
+        utf8_estimate = raw_size.wire_bytes + MESSAGE_FRAMING * (len(messages) + 1)
         stats = dict(
             request.context_stats,
-            characters=size.characters,
-            input_wire_bytes=size.wire_bytes,
-            estimated_input_tokens=size.estimated_tokens,
-            character_estimate_tokens=character_input_estimate(updated),
+            characters=raw_size.characters,
+            input_wire_bytes=raw_size.wire_bytes,
+            estimated_input_tokens=estimated_tokens,
+            raw_estimated_tokens=raw_size.estimated_tokens,
+            calibration_scale=round(scale, 4),
+            utf8_bytes_estimate=utf8_estimate,
             token_estimator=INPUT_ESTIMATOR,
             input_meter_version=INPUT_METER_VERSION,
             messages=len(messages),
@@ -435,35 +570,42 @@ class RunContext:
         limit = request.context_stats.get("input_limit_tokens") or self.settings.input_limit(
             updated.config.max_output_tokens
         )
-        if size.estimated_tokens > limit:
+        if estimated_tokens > limit:
             raise failure(
                 "limit", "context_too_large", "Request exceeds model input budget", "runtime"
             )
         return updated
 
-    async def _refresh_inventory(self, *, check_membership=True):
+    async def _refresh_inventory(self, *, check_membership=True, include_prepared=False):
         rows = (
             await self.store.workspace.run_documents(self.run, check_membership=check_membership)
             if self.store.workspace
             else []
         )
-        self.allowed = {row["id"] for row in rows}
-        if not self.allowed.issuperset(self.run.get("snapshot_attachment_ids") or ()):
+        db_allowed = {row["id"] for row in rows}
+        inventory = {row["id"]: row for row in document_metadata(rows)}
+        if include_prepared:
+            self.prepared_existing = set(db_allowed)
+            self.allowed = db_allowed | set(self.prepared_files)
+            inventory.update(
+                (row["id"], row) for row in document_metadata(self.prepared_files.values())
+            )
+        else:
+            self.allowed = db_allowed
+        missing = set(self.run.get("snapshot_attachment_ids") or ()) - self.allowed
+        if self.run["trigger"] == "schedule":
+            self.missing_schedule_files = missing
+        elif missing:
             raise failure(
                 "limit",
                 "context_file_access_revoked",
                 "A task attachment is unavailable",
                 "runtime",
             )
-        self.inventory = document_metadata(rows)
+        self.inventory = list(inventory.values())
+        self.base_inventory = [row for row in self.base_inventory if row["id"] in self.allowed]
+        self.announced_file_ids &= self.allowed
         self.current = [self._refresh_document_message(message) for message in self.current]
-        snapshot = self.run.get("task_snapshot") or {}
-        if (self.run["trigger"] in {"task", "rerun"} or "title" in snapshot) and not {
-            row["id"] for row in self.inventory if row["media_type"] == PDF_TYPE
-        }.issuperset(self.run["snapshot_attachment_ids"]):
-            raise failure(
-                "limit", "task_attachment_type", "Task attachments must be PDF documents", "runtime"
-            )
 
     @staticmethod
     def _attachment_reference(remaining, inventory):
@@ -506,22 +648,25 @@ class RunContext:
                 "messages": current[:index] + references + current[index:],
             }
         )
-        return self.memory.snapshot.apply(fixed) if self.memory and self.memory.snapshot else fixed
+        if self.memory and self.memory.snapshot:
+            fixed = self.memory.snapshot.apply(fixed)
+        fixed.system_instruction = self._schedule_instruction(fixed.system_instruction)
+        return fixed
 
     def _fit_metadata(self, current, remaining, inventory, index):
         fixed = self._fixed_request(current, remaining, inventory, index)
         if self.settings.context_policy == "p1" and inventory:
-            if measure_input(fixed)[1] > self.settings.input_budget:
+            if measure_input(fixed, scale=self.calibrator.scale)[1] > self.settings.input_budget:
                 return self._fixed_request(current, remaining, [], index)
         return fixed
 
     def _checked_fixed_request(self):
         fixed = self._fit_metadata(
-            self.current, self.remaining_tools, self.inventory, self.metadata_index
+            self.current, self.remaining_tools, self.base_inventory, self.metadata_index
         )
         if (
             self.settings.context_policy != "p1"
-            and measure_input(fixed)[1] > self.settings.input_budget
+            and measure_input(fixed, scale=self.calibrator.scale)[1] > self.settings.input_budget
         ):
             raise failure(
                 "limit",
@@ -541,7 +686,7 @@ class RunContext:
 
     def tool_input_headroom(self, remaining_in_run):
         request = self._fixed_request(
-            self.current, remaining_in_run, self.inventory, self.metadata_index
+            self.current, remaining_in_run, self.base_inventory, self.metadata_index
         )
         if self.batch_request is not None:
             frozen_memory = [
@@ -556,4 +701,4 @@ class RunContext:
                     + [message for message in request.messages if message.role != "memory"],
                 )
             )
-        return self.batch_input_budget - measure_input(request)[1]
+        return self.batch_input_budget - measure_input(request, scale=self.calibrator.scale)[1]
