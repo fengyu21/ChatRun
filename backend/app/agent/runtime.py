@@ -28,7 +28,7 @@ from app.contracts import (
     failure,
 )
 from app.db.chat_history import ChatInputsChanged
-from app.db.execution import RunExecution, current_attempt_error, interrupted, output_message
+from app.db.execution import RunExecution, current_attempt_error, interrupted
 from app.db.store import Store
 from app.streaming.stream_protocol import WorkerEvent
 
@@ -82,16 +82,11 @@ class AgentLoop:
             (
                 row["iteration"]
                 for row in models.values()
-                if row["execution"] or row["parent_step_id"]
+                if row["inputs_accepted"] or row["execution"] or row["parent_step_id"]
             ),
             default=0,
         )
-        references = {
-            output_message(row).model_dump_json(): [row["kind"], row["id"]]
-            for row in rows
-            if row["output"] is not None and row["state"] == "succeeded"
-        }
-        run_text, seen_calls = [], set()
+        seen_calls = set()
         total_usage, usage_complete, output_size = {}, True, 0
         policy = limits.get("loop_policy", {})
         detector = ToolLoop(policy) if policy.get("version") == LOOP_VERSION else None
@@ -132,19 +127,17 @@ class AgentLoop:
             else:
                 remaining_tools = None if max_tools is None else max_tools - len(seen_calls)
                 if step and step["execution"]:
-                    request, current = await execution.restore_model(step, rows)
-                    context.restore_batch(request, current, step["execution"])
+                    request, current = await execution.restore_model(step, rows, context=context)
                     step_id = step["id"]
                 elif step and step["parent_step_id"]:
                     source = models[iteration - 1]
-                    frozen, current = await execution.restore_model(source, rows)
-                    context.restore_batch(frozen, current, source["execution"])
+                    frozen, current = await execution.restore_model(source, rows, context=context)
                     request = await context.prepare_replacement(
                         execution, step, source, frozen, remaining_tools
                     )
                     step_id = step["id"]
                     await execution.checkpoint_model(
-                        step_id, request, context, references, replaces=source["id"]
+                        step_id, request, context, replaces=source["id"]
                     )
                 else:
                     step_id = step["id"] if step else None
@@ -156,14 +149,14 @@ class AgentLoop:
                         context.metadata_anchored,
                     )
                     for attempt in range(3):
-                        step_id, request = await context.prepare_model_step(
-                            iteration,
-                            remaining_tools,
-                            step_id=step_id,
-                            close_epoch=detector.close_epoch if detector is not None else None,
-                        )
                         try:
-                            await execution.checkpoint_model(step_id, request, context, references)
+                            step_id, request = await context.prepare_model_step(
+                                iteration,
+                                remaining_tools,
+                                step_id=step_id,
+                                close_epoch=detector.close_epoch if detector is not None else None,
+                            )
+                            await execution.checkpoint_model(step_id, request, context)
                         except ChatInputsChanged as exc:
                             if attempt == 2:
                                 raise failure(
@@ -212,7 +205,6 @@ class AgentLoop:
                     continue
 
             if output.text:
-                run_text.append(output.text)
                 output_size += len(output.text)
             if output.usage is None:
                 usage_complete = False
@@ -226,7 +218,7 @@ class AgentLoop:
                 return await self.store.succeed_run(
                     run,
                     step_id,
-                    "".join(run_text),
+                    output.text,
                     usage=total_usage if usage_complete else None,
                     step_usage=step_usage,
                 )
@@ -236,8 +228,7 @@ class AgentLoop:
                 raise failure(
                     "tool_error", "duplicate_tool_call", "Model repeated a tool call id", "model"
                 )
-            context.append_calls(output)
-            references[context.current[-1].model_dump_json()] = ["model", step_id]
+            context.append_calls(output, step_id)
             metered = context.batch_meter_version in SUPPORTED_METER_VERSIONS
             scale = context.calibrator.scale
             reserves = (
@@ -275,7 +266,7 @@ class AgentLoop:
                     )
                 old = tools.get(call.id)
                 loop_info = decisions[index]
-                if old:
+                if old and old["execution"] is not None:
                     if old["parent_step_id"] != step_id or old["execution"]["index"] != index:
                         raise interrupted()
                     tool_step, budget = old["id"], old["execution"]["budget"]
@@ -283,23 +274,16 @@ class AgentLoop:
                     tool_scale = old["execution"].get("calibration_scale", scale)
                     loop_info = old["execution"].get("loop")
                 else:
-                    remaining = len(output.tool_calls) - index
                     budget_version = context.batch_meter_version
                     tool_scale = scale
-                    if metered:
-                        spare = context.tool_input_headroom(after_batch) - sum(reserves[index:])
-                        if spare < 0:
-                            raise failure(
-                                "limit",
-                                "context_too_large",
-                                "The tool batch and its required replies exceed model input budget",
-                                "runtime",
-                            )
-                        budget = reserves[index] + spare // remaining
-                    else:
-                        remaining_tools = None if max_tools is None else max_tools - len(seen_calls)
-                        headroom = context.tool_input_headroom(remaining_tools)
-                        budget = max(0, headroom // remaining)
+                    if metered and context.tool_input_headroom(after_batch) < sum(reserves[index:]):
+                        raise failure(
+                            "limit",
+                            "context_too_large",
+                            "The tool batch and its required replies exceed model input budget",
+                            "runtime",
+                        )
+                    budget = self.tools.execution_budget(call.name)
                     tool_step = await self.store.start_step(
                         run,
                         "tool",
@@ -342,8 +326,7 @@ class AgentLoop:
                 )
                 if loop_info is not None:
                     completed.append((tool_step, loop_info))
-                context.append_result(result)
-                references[context.current[-1].model_dump_json()] = ["tool", tool_step]
+                context.append_result(result, tool_step)
             if detector is not None:
                 detector.record(completed)
 
@@ -623,6 +606,7 @@ class AgentLoop:
                     step_id,
                     outgoing.context_stats,
                     context.redactions(outgoing),
+                    allowed=context.allowed,
                     missing_schedule_files=context.missing_schedule_files,
                 )
                 async with aclosing(self.model.stream(outgoing)) as stream:

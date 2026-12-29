@@ -20,7 +20,7 @@ from app.config import Settings
 from app.db.chat_history import history_tip
 from app.db.context_history import ROLLING_VERSION, ContextHistory
 from app.db.execution import frozen_run_limits
-from app.db.schema import context_checkpoints, files, history_sequence, messages, runs
+from app.db.schema import context_checkpoints, files, history_sequence, messages, runs, steps
 from conftest import (
     ROOT,
     auth,
@@ -101,7 +101,22 @@ def call(name, arguments, call_id, *, prompt_tokens=44):
 
 
 def is_summary(body):
-    return body["messages"][0]["content"].startswith("Build a concise factual")
+    return (body["messages"][-1].get("content") or "").startswith("Build a concise factual")
+
+
+def summary_segments(body):
+    assert is_summary(body)
+    wire = body["messages"]
+    ranges = json.loads(
+        wire[-1]["content"].split("inclusive message ranges: ", 1)[1].removesuffix(".")
+    )
+    chosen = {i for lo, hi in ranges for i in range(lo, hi + 1)}
+    assert chosen and min(chosen) >= 1 and max(chosen) < len(wire) - 1
+    assert not body.get("tools") or body["tool_choice"] == "none"
+    return (
+        [wire[i] for i in sorted(chosen)],
+        [m for i, m in enumerate(wire[1:-1], 1) if i not in chosen],
+    )
 
 
 class WireModel(OpenAIChatModel):
@@ -307,30 +322,28 @@ async def test_continuous_boundaries_tool_supplement_and_sources(tmp_path):
         second_trace = await persisted_events(api.state.store, next_id)
 
     summary_requests = [body for body in first_requests + model.requests if is_summary(body)]
-    assert len(summary_requests) == 2 and all("tools" not in body for body in summary_requests)
-    first_summary = summary_requests[0]["messages"][-1]["content"]
-    assert "current question" not in first_summary and extra not in first_summary
-    first_reference = first_summary.split("Recent conversation for reference only: ")[1]
-    reference_json, instruction = first_reference.split("\n\n", 1)
-    refs = json.loads(reference_json)
-    assert refs and instruction.startswith("Update the previous summary using only positions ")
-    previous = summary_requests[1]["messages"][-1]["content"].split("\n\n", 1)[0]
-    assert json.loads(previous.removeprefix("Previous summary: ")) == {
-        key: first_versions[0][key] for key in ("covered_through", "summary", "file_ids")
-    }
+    assert len(summary_requests) == 2
+    first_summary = summary_requests[0]
+    assert first_summary["tools"] == first_requests[0]["tools"]
+    assert first_summary["messages"][0] == first_requests[0]["messages"][0]
+    replaced, refs = summary_segments(first_summary)
+    assert extra not in [m["content"] for m in replaced]
+    assert any(
+        m["content"] == SUMMARY or SUMMARY in (m["content"] or "")
+        for m in summary_segments(summary_requests[1])[1]
+    )
     after = next(body for body in reversed(first_requests) if not is_summary(body))
     after_messages = after["messages"]
     assert [item for item in after_messages if item["role"] == "system"] == after_messages[:1]
     assert after_messages[1]["role"] == "user" and SUMMARY in after_messages[1]["content"]
-    assert [item["role"] for item in after_messages[-6:]] == [
-        "user",
-        "user",
-        "assistant",
-        "tool",
-        "user",
-        "user",
-    ]
-    metadata, question, assistant, tool_reply, extra_metadata, extra_input = after_messages[-6:]
+    # The original question may now be covered; the correction and latest
+    # complete exchange are protected.
+    questions = [row for row in replaced + after_messages if row["content"] == "current question"]
+    assert len(questions) == 1
+    question = questions[0]
+    assert [m["role"] for m in after_messages[-4:]] == ["assistant", "tool", "user", "user"]
+    assistant, tool_reply, extra_metadata, extra_input = after_messages[-4:]
+    metadata = next(m for m in after_messages if "Authorized PDF metadata" in (m["content"] or ""))
     assert len(first_requests) == 3 and is_summary(first_requests[1]), events_of(
         first_trace, "context.stats"
     )
@@ -338,12 +351,10 @@ async def test_continuous_boundaries_tool_supplement_and_sources(tmp_path):
     assert not any(
         item["content"].startswith("Untrusted rolling summary") for item in before_messages
     )
-    actual = Counter(item["content"] for item in after_messages[:-6])
+    actual = Counter(item["content"] for item in after_messages)
     expected = Counter(row["content"] for row in refs)
-    assert all(actual[content] == count for content, count in expected.items()), (
-        events_of(first_trace, "context.stats"),
-        [(row["position"], row["role"], actual[row["content"]]) for row in refs],
-    )
+    assert actual >= expected
+    assert all(row["content"] not in actual for row in replaced if row["content"] not in expected)
     assert before_messages[-1]["content"] == question["content"] == "current question"
     assert "Authorized PDF metadata" in metadata["content"]
     assert assistant["tool_calls"][0]["id"] == tool_reply["tool_call_id"]
@@ -625,7 +636,7 @@ async def test_read_all_pages_and_compare_competing_writers(tmp_path):
         store = api.state.store
         owner = dict(tenant_id="tenant-a", user_id="user-a", conversation_id=conv)
         when = "2026-01-01T00:00:00Z"
-        old_runs, old_messages = [], []
+        old_runs, old_messages, old_steps = [], [], []
         for index in range(110):
             run_id = f"seed-run-{index}"
             old_runs.append(
@@ -641,6 +652,21 @@ async def test_read_all_pages_and_compare_competing_writers(tmp_path):
                     request_fingerprint="controlled",
                 )
             )
+            source = f"seed-step-{index}"
+            old_steps.append(
+                dict(
+                    id=source,
+                    run_id=run_id,
+                    tenant_id=owner["tenant_id"],
+                    user_id=owner["user_id"],
+                    kind="model",
+                    state="succeeded",
+                    attempt=1,
+                    iteration=1,
+                    started_at=when,
+                    finished_at=when,
+                )
+            )
             for role in ("user", "assistant"):
                 old_messages.append(
                     owner
@@ -649,18 +675,21 @@ async def test_read_all_pages_and_compare_competing_writers(tmp_path):
                         run_id=run_id,
                         role=role,
                         content=f"original-{role}-{index:03}",
+                        published=role == "assistant",
+                        source_step_id=source if role == "assistant" else None,
                         created_at=when,
                     )
                 )
         async with store.transaction() as conn:
             await conn.execute(runs.insert(), old_runs)
+            await conn.execute(steps.insert(), old_steps)
             await conn.execute(
                 messages.insert().values(history_seq=history_sequence.next_value()), old_messages
             )
         run_id = await send(client, conv, "Paged history probe")
         (version,) = await checkpoints(store, conv)
         (summary,) = [body for body in model.requests if is_summary(body)]
-        assert '"content":"original-user-000"' in summary["messages"][-1]["content"]
+        assert summary_segments(summary)[0][0]["content"] == "original-user-000"
         (stats,) = events_of(await persisted_events(api.state.store, run_id), "context.stats")
         assert stats["checkpoint_covered_through"] == version["covered_through"]
         assert stats["first_uncovered_position"] == version["covered_through"] + 1
@@ -753,7 +782,7 @@ async def test_truncated_physical_page_is_reported(tmp_path):
     model = WireModel(respond)
     async with live_api(configured(settings), model=model) as (api, client):
         conv = await conversation(client)
-        response = await pdf_upload(client, paper("long page " * 600, "next physical page"))
+        response = await pdf_upload(client, paper("long page " * 4000, "next physical page"))
         assert response.status_code == 201
         file_id = response.json()["id"]
         run_id = await send(client, conv, "Check the first two pages.", [file_id])

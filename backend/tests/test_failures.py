@@ -372,7 +372,10 @@ async def test_success_finalization_failure_rolls_back_assistant_and_final_state
     user_message, interrupted = response.json()["messages"]
     assert user_message["role"] == "user"
     (aborted,) = aborted_messages
-    assert aborted not in {user_message["id"], interrupted["id"]}
+    # The result existed before publication. Rollback keeps its identity and
+    # the failure transaction publishes it exactly once as interrupted.
+    assert aborted == interrupted["id"] != user_message["id"]
+    assert (await api.state.store.list_steps(run_id))[-1]["output_message_id"] == aborted
     assert (
         interrupted["role"] == "assistant" and interrupted["interrupted"] and interrupted["content"]
     )

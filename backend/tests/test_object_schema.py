@@ -23,6 +23,14 @@ async def test_empty_round_trip(tmp_path):
             assert await db.scalar(sa.text("SELECT to_regclass('file_cleanup')")) is None
             await db.run_sync(downgrade)
             assert await db.scalar(sa.text("SELECT version_num FROM alembic_version")) == (
+                "0028_message_batches"
+            )
+            await db.run_sync(downgrade)
+            assert await db.scalar(sa.text("SELECT version_num FROM alembic_version")) == (
+                "0027_scheduler_quota"
+            )
+            await db.run_sync(downgrade)
+            assert await db.scalar(sa.text("SELECT version_num FROM alembic_version")) == (
                 "0026_report_objects"
             )
             assert await db.scalar(sa.text("SELECT to_regclass('schedule_scan_cursor')")) is None

@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { taskAttachmentTests } from "./task-attachments.test.mjs";
 
-import { ApiError, createApi } from "../../frontend/js/api.js?v=18";
+import { ApiError, createApi } from "../../frontend/js/api.js?v=19";
 import { identityScope, resolveConfig, storageKeys } from "../../frontend/js/config.js";
 import { createSession } from "../../frontend/js/session.js";
 import { createStorage } from "../../frontend/js/storage.js";
@@ -26,6 +26,7 @@ import {
   isTerminal,
   phaseLabel,
   reconcileRunRecord,
+  replyText,
   sanitizePending,
   sanitizeRuns,
   upsertRun,
@@ -56,7 +57,7 @@ function chatSyncFixture(api, runs = [], storage = {}) {
 }
 
 const syncUser = { id: "msg_user", run_id: "run_sync", role: "user", content: "Question" };
-const syncAnswer = { id: "msg_reply", run_id: "run_sync", role: "assistant", content: "Answer" };
+const syncAnswer = { id: "msg_reply", run_id: "run_sync", role: "assistant", published: true, content: "Answer" };
 const syncRunning = { id: "run_sync", conversation_id: "conv_sync", state: "running" };
 
 const streamStatus = (active, finished = null, messageId = null) => ({
@@ -66,7 +67,7 @@ const streamStatus = (active, finished = null, messageId = null) => ({
 });
 
 const streamSnapshot = (status, generation = 1, seq = 0, text = "") => ({
-  v: 2, type: "conversation.snapshot", data: { ...status, degraded: false, baseline: status.stream_run_id
+  v: 3, type: "conversation.snapshot", data: { ...status, degraded: false, baseline: status.stream_run_id
     ? { run_id: status.stream_run_id, generation, pg_seq: seq, stream_id: "0-0", text, active_step: null, context_stats: null } : null },
 });
 
@@ -76,7 +77,7 @@ function controlledConversationFeeds() {
     body: new ReadableStream({ start(controller) {
       connections.push({ id, signal, degradedRun, close: () => controller.close(), send(...events) {
         const frames = events.map((event) =>
-          `event: ${event.type}\ndata: ${JSON.stringify({ v: 2, conversation_id: id, ...event })}\n\n`);
+          `event: ${event.type}\ndata: ${JSON.stringify({ v: 3, conversation_id: id, ...event })}\n\n`);
         controller.enqueue(new TextEncoder().encode(frames.join("")));
       } });
     } }),
@@ -88,6 +89,49 @@ async function eventually(condition) {
   for (let i = 0; i < 100 && !condition(); i++) await new Promise((resolve) => setTimeout(resolve, 2));
   assert.ok(condition());
 }
+
+test("R2.1 published anchors replace drafts and project only ordered text parts", () => {
+  const run = { ...createRunRecord({ id: syncRunning.id }), draft: "Step one. Live." };
+  const internal = [
+    { ...syncAnswer, published: false },
+    { ...syncAnswer, id: "tool", role: "tool" },
+    { ...syncAnswer, id: "runtime", role: "runtime" },
+  ];
+  assert.equal(dropAnsweredDrafts([run], internal)[0].draft, run.draft);
+  assert.deepEqual(buildTurns({ messages: internal }), []);
+  const reply = { ...syncAnswer, parts: [
+    { type: "text", message_id: "first", content: "Step one. " },
+    { type: "tool", message_id: "tool", step_id: "step", name: "web_search" },
+    { type: "text", message_id: syncAnswer.id, content: "Done." },
+  ] };
+  const messages = [syncUser, reply, ...internal];
+  assert.equal(replyText(buildTurns({ messages })[0].assistantMessage), "Step one. Done.");
+  assert.equal(dropAnsweredDrafts([run], messages)[0].draft, "");
+  assert.equal(replyText({ ...reply, parts: [] }), "");
+  const ended = reconcileRunRecord(run, { state: "cancelled" });
+  assert.equal(upsertRun([run], ended)[0].draft, "");
+});
+
+test("R2.1 message pages follow the public cursor and reject incompatible servers", async () => {
+  const previous = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (!parsed.pathname.endsWith("/messages")) return Response.json({ chat_protocol: 2 });
+    calls.push(parsed.searchParams.get("after"));
+    return Response.json(calls.length === 1
+      ? { messages: [syncUser], next_after: syncUser.id }
+      : { messages: [syncAnswer], next_after: null });
+  };
+  try {
+    const api = createApi({ baseUrl: "http://localhost:8000" });
+    assert.deepEqual(await api.listMessages("room"), [syncUser, syncAnswer]);
+    assert.deepEqual(calls, [null, syncUser.id]);
+    await assert.rejects(api.getConversation("room"), { code: "stream_version_unsupported" });
+  } finally {
+    globalThis.fetch = previous;
+  }
+});
 
 test("R0.4a replaces the prefix, deduplicates sparse PG cursors and hands off on one connection", async () => {
   const feeds = controlledConversationFeeds();
@@ -108,8 +152,10 @@ test("R0.4a replaces the prefix, deduplicates sparse PG cursors and hands off on
     await session.syncConversation();
     const [feed] = feeds.connections;
     const delta = { run_id: syncRunning.id, type: "message.delta", generation: 2, stream_id: "1-0",
-      data: { text: "suffix" } };
-    feed.send(streamSnapshot(active, 2, 8, "prefix "), delta, delta);
+      step_id: "live", data: { text: "suffix" } };
+    const initial = streamSnapshot(active, 2, 8, "prefix ");
+    initial.data.baseline.active_step = { kind: "model", stepId: "live" };
+    feed.send(initial, delta, delta);
     await eventually(() => store.getState().runs[0]?.draft === "prefix suffix");
 
     messages = [syncUser, syncAnswer, second];
@@ -145,14 +191,15 @@ test("R0.4e uses independent Stream IDs and per-Step PG control clocks", async (
     await session.syncConversation();
     const [feed] = feeds.connections;
     const snapshot = streamSnapshot(active, 7, 0, "");
-    snapshot.v = 2;
+    snapshot.v = 3;
     Object.assign(snapshot.data.baseline, { stream_id: "8-0", pg_seq: 50 });
     const frame = (type, fields, data) => ({
-      v: 2, type, run_id: syncRunning.id, generation: 7, ...fields, data,
+      v: 3, type, run_id: syncRunning.id, generation: 7, ...fields, data,
     });
     feed.send(snapshot,
       frame("step.started", { stream_id: "9-0", pg_seq: 62, step_id: "S2" }, { kind: "model" }),
       frame("step.finished", { stream_id: "10-0", pg_seq: 61, step_id: "S1" }, { state: "succeeded" }),
+      frame("message.delta", { stream_id: "11-0", step_id: "S1" }, { text: "old step" }),
       frame("message.delta", { stream_id: "12-0", step_id: "S2" }, { text: "Visible " }),
       frame("message.delta", { stream_id: "12-0", step_id: "S2" }, { text: "duplicate" }),
       frame("message.delta", { stream_id: "13-0", step_id: "S2" }, { text: "draft" }));
@@ -161,7 +208,7 @@ test("R0.4e uses independent Stream IDs and per-Step PG control clocks", async (
     const ended = { ...syncRunning, state: "failed" };
     feed.send(frame("run.finished", { pg_seq: 64 }, { state: "failed", message_id: null }),
       frame("message.delta", { stream_id: "14-0", step_id: "S2" }, { text: "late" }),
-      { ...streamSnapshot(streamStatus([], ended)), v: 2 }, { type: "conversation.idle", v: 2 });
+      { ...streamSnapshot(streamStatus([], ended)), v: 3 }, { type: "conversation.idle", v: 3 });
     await eventually(() => store.getState().runs[0]?.state === "failed");
     assert.equal(store.getState().runs[0].draft, "");
     assert.equal(store.getState().runs[0].partial, "");
@@ -357,7 +404,7 @@ test("R0.4a a recovered receipt opens the conversation after an earlier idle sta
   const item = { key: "lost-receipt", message: syncUser.content };
   let accepted = false;
   const api = {
-    getConversation: async (id) => ({ id, chat_protocol: 2, conversation_stream: true }),
+    getConversation: async (id) => ({ id, chat_protocol: 3, conversation_stream: true }),
     listConversations: async () => [{ id: syncRunning.conversation_id }],
     listMessages: async () => accepted ? [syncUser] : [],
     conversationStatus: async () => streamStatus(accepted ? [syncRunning] : []),
@@ -529,7 +576,7 @@ test("R0.2 SSE terminal handoff supersedes a status request holding the old acti
     finished = true;
     const frames = [
       streamSnapshot(active),
-      { v: 2, run_id: syncRunning.id, pg_seq: 1, type: "run.finished", data: { state: "succeeded", message_id: syncAnswer.id } },
+      { v: 3, run_id: syncRunning.id, pg_seq: 1, type: "run.finished", data: { state: "succeeded", message_id: syncAnswer.id } },
       streamSnapshot(streamStatus([], syncRunning, syncAnswer.id)),
     ];
     controller.enqueue(new TextEncoder().encode(frames.map((frame) =>
@@ -864,7 +911,7 @@ test("a succeeded Run carries no partial, and a durable reply clears both fields
   assert.equal(runs[0].partial, "");
   assert.equal(runs[0].draft, "hello");
 
-  const cleared = dropAnsweredDrafts(runs, [{ run_id: "run_1", role: "assistant", content: "hello" }]);
+  const cleared = dropAnsweredDrafts(runs, [{ run_id: "run_1", role: "assistant", published: true, content: "hello" }]);
   assert.equal(cleared[0].draft, "");
   assert.equal(cleared[0].partial, "");
 });
@@ -883,7 +930,7 @@ test("buildTurns groups an interleaved transcript by Run", () => {
   const messages = [
     { id: "m1", run_id: "run_1", role: "user", content: "first", created_at: "t1" },
     { id: "m2", run_id: "run_2", role: "user", content: "second", created_at: "t2" },
-    { id: "m3", run_id: "run_1", role: "assistant", content: "answer one", created_at: "t3" },
+    { id: "m3", run_id: "run_1", role: "assistant", published: true, content: "answer one", created_at: "t3" },
   ];
   const runs = [createRunRecord({ id: "run_1" }), createRunRecord({ id: "run_2" })];
   const turns = buildTurns({ messages, runs, pending: [{ key: "k", message: "third", createdAt: "t4" }] });
@@ -905,7 +952,7 @@ test("a Run known only from messages still produces a turn", () => {
 test("dropAnsweredDrafts clears drafts that the backend already stored", () => {
   const runs = [{ ...createRunRecord({ id: "run_1" }), draft: "streamed text" }];
   const dropped = dropAnsweredDrafts(runs, [
-    { run_id: "run_1", role: "assistant", content: "streamed text" },
+    { run_id: "run_1", role: "assistant", published: true, content: "streamed text" },
   ]);
   assert.equal(dropped[0].draft, "");
 });

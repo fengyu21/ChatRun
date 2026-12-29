@@ -31,7 +31,7 @@ await withBrowser(temporary, "p41", async (first) => {
     await click("#composer-send");
     const id = await wait(`live ${marker} Run`, `p0.store.getState().activeRunId && ${q("#messages")}.innerText.includes(${JSON.stringify(`Started ${marker}.`)}) && p0.store.getState().activeRunId`);
     const room = await evaluate("p0.store.getState().conversationId");
-    const path = `/api/conversations/${encodeURIComponent(room)}/stream?stream_version=2`;
+    const path = `/api/conversations/${encodeURIComponent(room)}/stream?stream_version=3`;
     await evaluate(`(() => {
       window.wire = { chunks: 0 };
       void (async () => {

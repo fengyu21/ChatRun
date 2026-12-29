@@ -28,7 +28,7 @@ def register_run_routes(api, Auth):
         raise HTTPException(
             status_code=410,
             detail=(
-                "Run event stream is retired; use /conversations/{id}/stream?stream_version=2 "
+                "Run event stream is retired; use /conversations/{id}/stream?stream_version=3 "
                 "or /runs/{id}/trace"
             ),
         )

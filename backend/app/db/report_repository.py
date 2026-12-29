@@ -13,6 +13,7 @@ from app.contracts import ModelResponse, ToolResult
 from app.db.execution import interrupted
 from app.db.file_access import MARKDOWN_TYPE
 from app.db.file_repository import delete_reports
+from app.db.outputs import result_text
 from app.db.schema import file_objects, files, steps
 
 Record = Mapping[str, Any]
@@ -49,7 +50,7 @@ class Intent:
 def report_steps(run_id: str):
     parent = steps.alias("model")
     return (
-        sa.select(steps, parent.c.output.label("model_output"))
+        sa.select(steps, result_text(), result_text(parent).label("model_output"))
         .outerjoin(
             parent,
             sa.and_(

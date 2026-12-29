@@ -6,8 +6,7 @@ if (-not (Test-Path -LiteralPath $pythonPath)) {
 
 Push-Location $projectRoot
 try {
-    $testTemp = Join-Path $projectRoot ('.tmp\pytest-' + [Guid]::NewGuid().ToString('N'))
-    & $pythonPath -m pytest -q -p no:cacheprovider --basetemp=$testTemp
+    & $pythonPath -m pytest -q -p no:cacheprovider
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & (Join-Path $projectRoot '.venv\Scripts\ruff.exe') check backend\app backend\tests
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

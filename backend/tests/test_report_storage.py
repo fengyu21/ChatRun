@@ -79,9 +79,8 @@ async def test_lost_put_receipt_rechecks_and_never_rotates_on_head_timeout(
         ws.objects.data[written[0]] = b"fake"
         response = await client.get(url, headers=headers())
         assert response.status_code == 503 and written[0] not in response.text
-        with pytest.raises(sa.exc.DBAPIError, match="Cannot downgrade 0026"):
+        with pytest.raises(sa.exc.DBAPIError, match="Cannot discard structured history"):
             async with store.transaction() as db:
-                await db.run_sync(downgrade)
                 await db.run_sync(downgrade)
         await store.check_schema()
 
@@ -155,6 +154,8 @@ async def test_pending_local_cleanup_refuses_upgrade(tmp_path):
         async with store.transaction() as db:
             await db.run_sync(downgrade)
             await db.run_sync(downgrade)
+            await db.run_sync(downgrade)
+            await db.run_sync(downgrade)
             await db.execute(
                 sa.text(
                     "INSERT INTO file_cleanup(storage_key,id,tenant_id,user_id,"
@@ -166,3 +167,29 @@ async def test_pending_local_cleanup_refuses_upgrade(tmp_path):
                 await db.run_sync(migrate)
         async with store.engine.connect() as db:
             assert await db.scalar(sa.text("SELECT size_bytes FROM file_cleanup")) == 4
+
+
+async def test_object_reports_still_block_0026_downgrade(tmp_path):
+    async with running_app(tmp_path, embedded_worker=False) as (api, _):
+        store = api.state.store
+        with pytest.raises(sa.exc.DBAPIError, match="Cannot downgrade 0026"):
+            async with store.transaction() as db:
+                await db.run_sync(downgrade)
+                await db.run_sync(downgrade)
+                await db.run_sync(downgrade)
+                await db.execute(
+                    files.insert().values(
+                        id="old",
+                        tenant_id="tenant-a",
+                        user_id="user-a",
+                        name="sample.md",
+                        media_type="text/markdown",
+                        size_bytes=4,
+                        kind="artifact",
+                        state="deleted",
+                        artifact_sha256="a" * 64,
+                        created_at="fixture",
+                    )
+                )
+                await db.run_sync(downgrade)
+        await store.check_schema()

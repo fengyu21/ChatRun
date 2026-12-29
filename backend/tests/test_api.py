@@ -102,7 +102,7 @@ async def test_two_tenants_cannot_read_or_write_each_others_resources(harness):
         for path in [
             f"/conversations/{foreign_conv}",
             f"/conversations/{foreign_conv}/messages",
-            f"/conversations/{foreign_conv}/stream?stream_version=2",
+            f"/conversations/{foreign_conv}/stream?stream_version=3",
             f"/runs/{foreign_run}",
             f"/runs/{foreign_run}/trace",
         ]:
@@ -132,7 +132,7 @@ async def test_owner_isolation_within_same_tenant(tmp_path):
         for path in [
             f"/conversations/{conv}",
             f"/conversations/{conv}/messages",
-            f"/conversations/{conv}/stream?stream_version=2",
+            f"/conversations/{conv}/stream?stream_version=3",
             f"/runs/{run_id}",
             f"/runs/{run_id}/trace",
         ]:
@@ -249,7 +249,7 @@ async def test_retired_run_events_endpoint_requires_auth_returns_410_and_hides_f
         assert response.status_code == 410
         assert not response.headers.get("content-type", "").startswith("text/event-stream")
         detail = response.json()["detail"]
-        assert "/conversations/{id}/stream?stream_version=2" in detail
+        assert "/conversations/{id}/stream?stream_version=3" in detail
         assert "/runs/{id}/trace" in detail
 
     schema = (await client.get("/openapi.json")).json()

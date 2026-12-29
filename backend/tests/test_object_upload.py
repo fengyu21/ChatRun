@@ -43,6 +43,8 @@ async def test_inflight_upload_blocks_downgrade(tmp_path):
                 await db.run_sync(downgrade)
                 await db.run_sync(downgrade)
                 await db.run_sync(downgrade)
+                await db.run_sync(downgrade)
+                await db.run_sync(downgrade)
         await store.check_schema()
         assert await usage(store) == row["size_bytes"]
 

@@ -476,7 +476,7 @@ async def test_model_timeout_or_crash_fences_only_the_current_step(
             mid = await receipt(h.client, conv, f"P32 {marker}", "p33-output-boundary")
             run_id = (await inspect_message(h.store, mid))["run_id"]
             if marker == "partial":
-                path = f"/conversations/{conv}/stream?stream_version=2"
+                path = f"/conversations/{conv}/stream?stream_version=3"
                 async with h.client.stream("GET", path, headers=headers()) as response:
                     feed = receive(response)
                     snapshot = (await anext(feed))["data"]["baseline"]
@@ -550,3 +550,25 @@ async def test_snapshot_cannot_send_an_attachment_after_run_access_is_revoked(p3
     assert step["execution"]["files"] == [pdf.json()["id"]]
     (stats,) = [e["data"] for e in trace if e["type"] == "context.stats"]
     assert stats["estimated_input_tokens"] < step["execution"]["stats"]["estimated_input_tokens"]
+
+
+async def test_kill_after_publication_does_not_replay_or_duplicate_reply(p33):
+    h, upstream = p33
+    room = await conversation(h.client)
+    worker = await h.worker("publisher", "published", **CONTROLLED_LEASE)
+    rid = await h.send(room, "chain", key="publication-replay")
+    assert (await wait_marker(h, "p33-fault"))["run_id"] == rid
+    before = await transcript(h.client, room)
+    user, reply = before
+    assert reply["published"] and reply["content"] == "Collected. Complete."
+    assert [part["type"] for part in reply["parts"]] == ["text", "tool", "tool", "text"]
+    await worker.kill()
+    await h.worker("replacement", "plain", **CONTROLLED_LEASE)
+    assert await h.send(room, "chain", key="publication-replay") == rid
+    assert await transcript(h.client, room) == before
+    public, events, _ = await execution(h, rid)
+    assert user["run_id"] == rid and events[-1]["data"]["message_id"] == reply["id"]
+    assert len(public["artifacts"]) == 1
+    assert sum(event["type"] == "artifact.created" for event in events) == 1
+    assert len(upstream.requests["chain"]) == 2 and len(upstream.searches["fat"]) == 1
+    assert (await h.row(runs, rid))["fencing_token"] == 1

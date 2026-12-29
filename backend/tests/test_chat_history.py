@@ -243,13 +243,13 @@ async def test_e3_model_receipt_transfer_preserves_inputs_and_history(tmp_path, 
         assert wire == [["M1"], ["M1", "M2"] if fail_first else ["M1", "A1", "M2"]]
         async with store.engine.connect() as db:
             frozen = await db.scalar(
-                sa.select(steps.c.execution).where(steps.c.id == before["consumed_step_id"])
+                sa.select(steps.c.input_message_ids).where(steps.c.id == before["consumed_step_id"])
             )
-        assert frozen["input_message_ids"] == [first]
+        assert frozen == [first]
         assert (await client.delete(f"/conversations/{cid}", headers=headers())).status_code == 204
 
 
-async def test_late_inputs_extend_the_pending_request_once(tmp_path, monkeypatch):
+async def test_post_acceptance_inputs_transfer_once(tmp_path, monkeypatch):
     entered, release = asyncio.Event(), asyncio.Event()
     wire = []
     original = RunContext._build_request
@@ -276,20 +276,30 @@ async def test_late_inputs_extend_the_pending_request_once(tmp_path, monkeypatch
             release.set()
         row = await inspect_message(api.state.store, first)
         assert (await wait_run(client, row["run_id"]))["state"] == "succeeded"
-        assert wire == [["M1", "M2", "M3"]]
+        successor = (await inspect_message(api.state.store, later[0]))["run_id"]
+        assert successor != row["run_id"]
+        assert (await wait_run(client, successor))["state"] == "succeeded"
+        assert wire == [["M1"], ["M1", "M2", "M3"]]
         row = await inspect_message(api.state.store, first)
         async with api.state.store.engine.connect() as db:
             snapshot = await db.scalar(
-                sa.select(steps.c.execution).where(steps.c.id == row["consumed_step_id"])
+                sa.select(steps.c.input_message_ids).where(steps.c.id == row["consumed_step_id"])
             )
-        assert snapshot["input_message_ids"] == [first, *later]
+        assert snapshot == [first]
         page = await client.get(f"/conversations/{room}/messages?limit=2", headers=headers())
-        assert [item["id"] for item in page.json()["messages"]] == [first, later[0]]
+        assert [item["content"] for item in page.json()["messages"]] == ["M1", "A1"]
         cursor = page.json()["next_after"]
         page2 = await client.get(
             f"/conversations/{room}/messages?limit=2&after={cursor}", headers=headers()
         )
-        assert [item["content"] for item in page2.json()["messages"]] == ["M3", "A1"]
+        assert [item["id"] for item in page2.json()["messages"]] == later
+        assert [item["content"] for item in await transcript(client, room)] == [
+            "M1",
+            "A1",
+            "M2",
+            "M3",
+            "A1",
+        ]
 
 
 async def test_stopping_running_run_keeps_visible_prefix_in_next_history(tmp_path):
@@ -335,20 +345,20 @@ async def test_attachment_visible_to_composer_before_freeze_and_consumed_once(
     tmp_path, monkeypatch, deleted
 ):
     entered, release = asyncio.Event(), asyncio.Event()
-    original = RunExecution.checkpoint_model
+    original = RunExecution.accept_model
     wire = []
 
-    async def before_freeze(self, *args):
+    async def before_freeze(self, *args, **kwargs):
         entered.set()
         await release.wait()
-        return await original(self, *args)
+        return await original(self, *args, **kwargs)
 
     class Model(StubModel):
         async def complete(self, request):
             wire.append(request)
             return ModelResponse(text="A1")
 
-    monkeypatch.setattr(RunExecution, "checkpoint_model", before_freeze)
+    monkeypatch.setattr(RunExecution, "accept_model", before_freeze)
     async with running_app(tmp_path, model=Model()) as (api, client):
         room = await conversation(client)
         uploaded = await pdf_upload(client, paper("Synthetic evidence"))
@@ -511,7 +521,9 @@ async def test_schedule_freezes_on_claim_and_distinguishes_null_cutoff_from_zero
 @pytest.mark.skipif(
     os.getenv("P02_PROCESS_ACCEPTANCE") != "1", reason="Requires independent workers"
 )
-@pytest.mark.parametrize("boundary", ["before", "after"])
+@pytest.mark.parametrize(
+    "boundary", ["before", "after", "before-t1", "after-t1", "before-summary", "after-summary"]
+)
 async def test_independent_worker_recovers_before_and_after_freeze(tmp_path, boundary):
     upstream = Upstream()
     settings = await database_settings(tmp_path)
@@ -522,20 +534,43 @@ async def test_independent_worker_recovers_before_and_after_freeze(tmp_path, bou
         try:
             await harness.start_api()
             room = await conversation(harness.client)
+            summary = boundary.endswith("-summary")
+            if summary:
+                from test_context_replacement import seed_history
+
+                await seed_history(harness.client, room, harness.store, settings)
+                harness.env.update(P1_MODEL_CONTEXT_TOKENS="8000", P0_MODEL_MAX_TOKENS="256")
             a = await harness.worker("a", boundary)
             mid = await receipt(harness.client, room, "P32 freeze-probe", "freeze")
             hold = await wait_marker(harness, "freeze-held")
             before = await harness.row(messages, mid)
-            assert bool(before["consumed_step_id"]) is (boundary == "after")
+            assert before["consumed_step_id"] == hold["step_id"]
+            if boundary == "before-t1":
+                assert before["history_seq"] is None
+                late = None
+            else:
+                step = await harness.row(steps, hold["step_id"])
+                assert step["inputs_accepted"] and step["input_message_ids"] == [mid]
+                assert (step["execution"] is not None) == (boundary == "after")
+                assert step["base_version"] == int(boundary == "after-summary")
+                late = await receipt(harness.client, room, "P32 after-freeze", "late")
+                assert (await harness.row(messages, late))["run_id"] == before["run_id"]
             assert upstream.calls["freeze-probe"] == 0
             await a.kill()
             await expire_stopped_lease(harness, before["run_id"], 1)
-            await harness.worker("b")
+            await harness.worker("b", "resume" if summary else None)
             result = await wait_run(harness.client, before["run_id"])
             assert result["state"] == "succeeded", result
             after = await harness.row(messages, mid)
-            assert after["consumed_step_id"] == hold["step_id"]
-            assert before["history_seq"] is None or before["history_seq"] == after["history_seq"]
+            assert after["consumed_step_id"] and after["history_seq"]
+            if late:
+                assert after["consumed_step_id"] == hold["step_id"]
+                assert before["history_seq"] == after["history_seq"]
+                assert (await harness.row(messages, late))["run_id"] != before["run_id"]
+            if summary:
+                assert (harness.directory / "summary-resume.json").exists() == (
+                    boundary == "before-summary"
+                )
             assert upstream.calls["freeze-probe"] == 1
         finally:
             await harness.close()

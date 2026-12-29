@@ -89,7 +89,7 @@ async function main() {
 
   const key = crypto.randomUUID();
   const message = "smoke: search AI Agent and summarize";
-  assert(conversation.chat_protocol === 2 && conversation.conversation_stream);
+  assert(conversation.chat_protocol === 3 && conversation.conversation_stream);
   const submit = async (text, idempotencyKey) => {
     const request = { conversationId: conversation.id, message: text, idempotencyKey };
     const receipt = await api.submitMessage(request);

@@ -73,7 +73,7 @@ class Reports:
                     .where(
                         steps.c.id == context.step_id,
                         steps.c.state == "running",
-                        steps.c.output.is_(None),
+                        steps.c.output_message_id.is_(None),
                         steps.c.tool_call_id == context.tool_call_id,
                     )
                     .with_for_update(of=steps)

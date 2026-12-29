@@ -140,7 +140,13 @@ async def test_tool_batch_checks_room_for_report_before_staging(tmp_path, monkey
         if oversized:
             assert run["state"] == "failed" and run["error"]["code"] == "context_too_large"
             assert not staged
-            assert all(step["kind"] == "model" for step in await api.state.store.list_steps(rid))
+            model, *pending = await api.state.store.list_steps(rid)
+            assert model["kind"] == "model"
+            assert [row["tool_call_id"] for row in pending] == ["search", "report"]
+            for row in pending:
+                assert row["state"] == "failed" and row["parent_step_id"] == model["id"]
+                assert row["attempt"] == 0 and row["started_at"] is None
+                assert row["output"] is None and row["attempt_token"] is None
         else:
             assert run["state"] == "succeeded", run
             assert staged == ["report"]

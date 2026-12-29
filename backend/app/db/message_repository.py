@@ -5,7 +5,7 @@ import hashlib
 import sqlalchemy as sa
 
 from app.auth import AuthContext
-from app.contracts import TERMINAL_STATES, ExecutionError, ModelResponse
+from app.contracts import TERMINAL_STATES, ExecutionError
 from app.db import file_repository as attachments_db
 from app.db.chat_history import ChatInputsChanged, next_history_seq
 from app.db.primitives import (
@@ -28,9 +28,41 @@ from app.db.schema import (
 )
 
 
+async def _reply_parts(db, run_ids):
+    if not run_ids:
+        return {}
+    # IDs came from the scoped page. Keep private tool payloads out of this projection.
+    query = (
+        sa.select(
+            messages.c.run_id,
+            messages.c.id,
+            messages.c.role,
+            messages.c.content,
+            steps.c.id.label("step_id"),
+            steps.c.tool_name,
+        )
+        .join(steps, steps.c.id == messages.c.source_step_id)
+        .where(messages.c.run_id.in_(run_ids), messages.c.history_seq.is_not(None))
+        .order_by(messages.c.history_seq)
+    )
+    result = {run_id: [] for run_id in run_ids}
+    for row in await db.execute(query):
+        if row.role == "tool":
+            result[row.run_id].append(
+                dict(type="tool", message_id=row.id, step_id=row.step_id, name=row.tool_name)
+            )
+        elif row.content:
+            result[row.run_id].append(dict(type="text", message_id=row.id, content=row.content))
+    return result
+
+
 class MessageRepositoryMixin:
     async def list_messages(self, auth, conversation_id, *, limit=None, after=None):
-        scope = sa.and_(messages.c.conversation_id == conversation_id, self._scope(messages, auth))
+        scope = sa.and_(
+            messages.c.conversation_id == conversation_id,
+            self._scope(messages, auth),
+            sa.or_(messages.c.role == "user", messages.c.published),
+        )
         ordering = self.message_order()
         async with self.engine.connect() as db:
             await self._conversation(db, auth, conversation_id)
@@ -69,6 +101,7 @@ class MessageRepositoryMixin:
             if limit is not None:
                 query = query.limit(limit)
             rows = (await db.execute(query)).mappings().all()
+            parts = await _reply_parts(db, [row["run_id"] for row in rows if row["published"]])
             refs = await attachments_db.message_attachments(
                 db, auth, conversation_id, [row["id"] for row in rows]
             )
@@ -91,6 +124,15 @@ class MessageRepositoryMixin:
                 )
             }
             message["interrupted"] = row["interrupted"]
+            if row["published"]:
+                fragments = parts[row["run_id"]]
+                message.update(
+                    published=True,
+                    parts=fragments,
+                    content="".join(
+                        part["content"] for part in fragments if part["type"] == "text"
+                    ),
+                )
             if row["role"] == "user":
                 message["input_state"] = (
                     "consumed"
@@ -342,19 +384,37 @@ class MessageRepositoryMixin:
         return followup
 
     async def _interrupted_message(self, db, run, now, prefix):
+        # A saved final answer has a stable message but no history position yet.
+        saved = await db.scalar(
+            sa.select(messages.c.id)
+            .join(steps, steps.c.output_message_id == messages.c.id)
+            .where(
+                messages.c.run_id == run["id"],
+                messages.c.role == "assistant",
+                messages.c.tool_calls.is_(None),
+                messages.c.history_seq.is_(None),
+                messages.c.content != "",
+                steps.c.state == "running",
+            )
+        )
+        if saved:
+            await db.execute(
+                messages.update()
+                .where(messages.c.id == saved)
+                .values(history_seq=await next_history_seq(db))
+            )
         model_steps = (
             await db.execute(
                 sa.select(
                     steps.c.id,
-                    steps.c.output,
                     steps.c.state,
-                    steps.c.first_output_at,
                     steps.c.attempt,
                     steps.c.attempt_token,
                 )
                 .where(
                     steps.c.run_id == run["id"],
                     steps.c.kind == "model",
+                    ~sa.exists().where(messages.c.source_step_id == steps.c.id),
                 )
                 .order_by(steps.c.position)
             )
@@ -369,11 +429,18 @@ class MessageRepositoryMixin:
             .order_by(run_events.c.seq)
         ):
             deltas.setdefault(event["step_id"], []).append(event["data"]["text"])
-        parts = []
+        anchor = await db.scalar(
+            sa.select(messages.c.id)
+            .where(
+                messages.c.run_id == run["id"],
+                messages.c.role == "assistant",
+                messages.c.history_seq.is_not(None),
+                messages.c.content != "",
+            )
+            .order_by(messages.c.history_seq.desc())
+            .limit(1)
+        )
         for step in model_steps:
-            if step.output is not None:
-                parts.append(ModelResponse.model_validate_json(step.output).text or "")
-                continue
             durable = "".join(deltas.get(step.id, ()))
             if (
                 prefix is not None
@@ -387,23 +454,26 @@ class MessageRepositoryMixin:
                 and prefix.text.startswith(durable)
             ):
                 durable = prefix.text
-            parts.append(durable)
-        text = "".join(parts)
-        if not text:
-            return None
-        message_id = new_id("msg")
-        await db.execute(
-            messages.insert().values(
-                id=message_id,
-                run_id=run["id"],
-                conversation_id=run["conversation_id"],
-                tenant_id=run["tenant_id"],
-                user_id=run["user_id"],
-                role="assistant",
-                content=text,
-                created_at=now,
-                interrupted=True,
-                history_seq=await next_history_seq(db),
+            if durable:
+                anchor = new_id("msg")
+                await db.execute(
+                    messages.insert().values(
+                        id=anchor,
+                        run_id=run["id"],
+                        conversation_id=run["conversation_id"],
+                        tenant_id=run["tenant_id"],
+                        user_id=run["user_id"],
+                        role="assistant",
+                        source_step_id=step.id,
+                        content=durable,
+                        created_at=now,
+                        history_seq=await next_history_seq(db),
+                    )
+                )
+        if anchor:
+            await db.execute(
+                messages.update()
+                .where(messages.c.id == anchor)
+                .values(interrupted=True, published=True)
             )
-        )
-        return message_id
+        return anchor

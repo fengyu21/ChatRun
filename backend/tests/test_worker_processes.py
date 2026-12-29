@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import signal
-import site
 import socket
 import subprocess
 import sys
@@ -228,14 +227,16 @@ class ProcessHarness:
             timeout=12,
             event_hooks={"request": [self.fixture_identity]},
         )
-        python_paths = [str(ROOT / "backend")]
+        interpreter_env = {}
         self.python = sys.executable
         if os.name == "nt" and sys.prefix != sys.base_prefix:
             # The venv launcher starts a second PID. Run the interpreter in the process we control.
             self.python = sys._base_executable
-            python_paths.extend(site.getsitepackages([sys.prefix]))
+            # Preserve the venv for nested isolated Python processes (PDF parsing).
+            interpreter_env["__PYVENV_LAUNCHER__"] = sys.executable
         self.env = os.environ | {
-            "PYTHONPATH": os.pathsep.join(python_paths),
+            **interpreter_env,
+            "PYTHONPATH": str(ROOT / "backend"),
             "PYTHONIOENCODING": "utf-8",
             "DATABASE_URL": settings.database_url,
             "P0_DATABASE_SCHEMA": settings.database_schema,

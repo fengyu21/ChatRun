@@ -9,6 +9,7 @@ import sqlalchemy as sa
 from app.agent.context import ATTACHMENT_METADATA, PDF_METADATA, SCHEDULE_ATTACHMENT_WARNING
 from app.contracts import ModelResponse, ToolCall
 from app.db import quota
+from app.db.outputs import result_text
 from app.db.schema import (
     context_checkpoints,
     deleted_schedule_keys,
@@ -53,7 +54,7 @@ class FixtureModel(StubModel):
     async def complete(self, request):
         question = next(m.content for m in reversed(request.messages) if m.role == "user")
         self.questions.append(question)
-        if "Export a report" in question and not request.tool_results:
+        if "Export a report" in question and request.messages[-1].role != "tool":
             return ModelResponse(
                 tool_calls=[
                     ToolCall(
@@ -608,7 +609,7 @@ async def test_delete_conversation_removes_its_report_references_and_keeps_other
         assert (await remove(client, "conversations", left)).status_code == 404
         for resource in (
             f"/conversations/{left}/messages",
-            f"/conversations/{left}/stream?stream_version=2",
+            f"/conversations/{left}/stream?stream_version=3",
             f"/runs/{run_id}",
             f"/runs/{run_id}/trace",
             f"/files/{report}/content",
@@ -746,9 +747,9 @@ async def test_report_cleanup_is_transactional_and_recovered_after_restart(tmp_p
         )
         async with store.engine.connect() as db:
             output = await db.scalar(
-                sa.select(steps.c.output).where(
-                    steps.c.run_id == blocked, steps.c.tool_name == "create_report"
-                )
+                sa.select(result_text())
+                .select_from(steps)
+                .where(steps.c.run_id == blocked, steps.c.tool_name == "create_report")
             )
             assert "file_quota_exceeded" in output
             assert await quota.balance(db, auth()) == (len(REPORT.encode()),) * 2

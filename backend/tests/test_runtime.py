@@ -52,13 +52,13 @@ async def test_model_deltas_batch_flush_on_idle_and_before_terminal_event(
     async with live_api(settings, model=GatedStream()) as (api, client):
         conv = await conversation(client)
         async with client.stream(
-            "GET", f"/conversations/{conv}/stream?stream_version=2", headers=headers()
+            "GET", f"/conversations/{conv}/stream?stream_version=3", headers=headers()
         ) as idle:
             assert (await anext(receive(idle)))["data"]["baseline"] is None
         mid = await receipt(client, conv, "stream", "batch")
         store = api.state.store
         run_id = (await inspect_message(store, mid))["run_id"]
-        path = f"/conversations/{conv}/stream?stream_version=2"
+        path = f"/conversations/{conv}/stream?stream_version=3"
         async with client.stream("GET", path, headers=headers()) as response:
             events = receive(response)
             initial = (await anext(events))["data"]
@@ -207,7 +207,7 @@ async def test_stream_reader_disconnect_does_not_cancel_runtime(tmp_path):
             conv = await conversation(client)
             run_id = (await submit(client, conv)).json()["run_id"]
             await asyncio.wait_for(started.wait(), 2)
-            path = f"/conversations/{conv}/stream?stream_version=2"
+            path = f"/conversations/{conv}/stream?stream_version=3"
             async with client.stream("GET", path, headers=headers()) as response:
                 first = await anext(receive(response))
                 assert first["type"] == "conversation.snapshot"

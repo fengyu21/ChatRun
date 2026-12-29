@@ -20,13 +20,15 @@ from test_context_compaction import (
     output,
     seed,
     send,
+    summary_segments,
     terminal,
 )
 from test_document_reports import submit_paper
 from test_file_upload_http import live_api, paper, pdf_upload
 
 # 三种策略比较时保留完整轨迹可装入的对照，包括新增的任务工具。
-WINDOW = 6_000
+LEGACY_WINDOW = 6_000
+WINDOW = 6_800
 PAGES = (
     "Synthetic benchmark. Compare A and B under the same fixed lab workload.",
     "System A took 120 ms. System B took 90 ms under the same workload.",
@@ -93,13 +95,13 @@ async def seed_trace(settings, case):
 def offline_model(file_id, case):
     def respond(body):
         if is_summary(body):
-            prefix = body["messages"][-1]["content"].split(
-                "Recent conversation for reference only: "
-            )[0]
+            prefix = str(summary_segments(body)[0])
             return output(
                 FACTS if "A took 120 ms" in prefix else "Recorded discussion preferences."
             )
-        tool = next((row for row in body["messages"] if row["role"] == "tool"), None)
+        # A reread must consult this turn's receipt even if the original read is in history.
+        tail = body["messages"][-1]
+        tool = tail if tail["role"] == "tool" else None
         if case == "reread":
             if tool is None:
                 return read(file_id, 3, 3)
@@ -161,6 +163,19 @@ def judge(case, answer, pages):
         ),
         limitations=limitations,
     )
+
+
+async def test_full_history_refuses_to_drop_tool_evidence_at_legacy_limit(tmp_path):
+    settings = await database_settings(tmp_path)
+    room, file_id, _ = await seed_trace(settings, "followup")
+    probe = offline_model(file_id, "followup")
+    options = configured(settings, LEGACY_WINDOW, context_policy="full", max_iterations=3)
+    async with live_api(options, model=probe) as (_, client):
+        rid = await submit_paper(client, room, QUESTIONS["followup"])
+        run = await terminal(client, rid)
+        assert run["state"] == "failed"
+        assert run["error"]["code"] == "history_snapshot_too_large"
+        assert not probe.requests
 
 
 @pytest.mark.parametrize("mode", ["offline", "real"])

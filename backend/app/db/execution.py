@@ -1,24 +1,21 @@
-import hashlib
 import json
 import logging
 from datetime import datetime, timedelta
 
 import sqlalchemy as sa
-from sqlalchemy.dialects.postgresql import insert
 
 from app.agent.tool_loop import LOOP_VERSION, LOOP_WINDOW, MAX_PERIOD
 from app.auth import AuthContext
 from app.contracts import (
-    ContextMessage,
     ExecutionError,
-    ModelRequest,
     ModelResponse,
-    ToolResult,
     failure,
 )
+from app.db import snapshots
 from app.db.authorization_audit import file_audit_id, write_best_effort_events, write_event
+from app.db.outputs import result_text, save_answer
 from app.db.run_lease import MEMBERSHIP_INACTIVE, RunLease, database_now, execution_member_active
-from app.db.schema import execution_parts, messages, run_events, runs, steps
+from app.db.schema import messages, run_events, runs, steps
 
 logger = logging.getLogger(__name__)
 
@@ -32,15 +29,6 @@ def current_attempt_error(step):
     if errors and errors[-1]["attempt"] == step["attempt"]:
         return errors[-1]
     return None
-
-
-def output_message(row):
-    if row["kind"] == "tool":
-        return ContextMessage(
-            role="tool", tool_result=ToolResult.model_validate_json(row["output"])
-        )
-    response = ModelResponse.model_validate_json(row["output"])
-    return ContextMessage(role="assistant", content=response.text, tool_calls=response.tool_calls)
 
 
 def frozen_run_limits(settings, *, has_deadline):
@@ -87,7 +75,7 @@ class RunExecution:
     async def load_steps(self):
         async with self.store.engine.connect() as db:
             rows = await db.execute(
-                sa.select(steps)
+                sa.select(steps, result_text())
                 .where(steps.c.run_id == self.lease.run_id, self.store._scope(steps, self.auth))
                 .order_by(steps.c.position)
             )
@@ -119,83 +107,55 @@ class RunExecution:
             step_id,
         )
 
-    def _step(self, step_id):
+    def _step(self, step_id, *, pending=False):
         return sa.and_(
             steps.c.id == step_id,
             steps.c.run_id == self.lease.run_id,
             self.store._scope(steps, self.auth),
-            steps.c.state == "running",
+            steps.c.state.in_(("running", "pending")) if pending else steps.c.state == "running",
         )
 
-    async def checkpoint_model(self, step_id, request, context, references, *, replaces=None):
-        parts = {}
+    async def accept_model(self, context, iteration):
+        return await snapshots.accept(self, context, iteration)
 
-        def part(text):
-            digest = hashlib.sha256(text.encode()).hexdigest()
-            parts[digest] = text
-            return digest
+    async def restore_admission(self, context, step_id):
+        async with self.store.engine.connect() as db:
+            step = (await db.execute(sa.select(steps).where(self._step(step_id)))).mappings().one()
+            if not step["inputs_accepted"] or step["execution"] is not None:
+                raise interrupted()
+            context.history.repository.step_id = step_id
+            admission = step["input_state"]
+            base = context.history.repository.base
+            if not base or step["base_version"] != base["version"]:
+                raise interrupted()
+            context.resumed_compaction = step["base_version"] != admission["start_version"]
+            parts = await snapshots.read_parts(
+                db, self.run["id"], [admission["current_state"], admission.get("summary_state")]
+            )
+            state = parts[admission["current_state"]]
+            summary = parts.get(admission.get("summary_state"), {"summary_attempted": []})
+            items = await snapshots.read_current(db, self.run, step, state)
+            context.restore_batch(None, items, dict(state, **summary))
+        await context._refresh_inventory()
 
-        def message_ref(message):
-            body = message.model_dump_json()
-            return references.get(body) or ["part", part(body)]
-
-        manifest = {
-            "version": 2 if context.new_chat else 1,
-            "messages": [message_ref(message) for message in request.messages],
-            "current": [message_ref(message) for message in context.current],
-            "config": part(request.config.model_dump_json()),
-            "system": part(request.system_instruction),
-            "tools": part(
-                json.dumps([tool.model_dump() for tool in request.tools], ensure_ascii=False)
-            ),
-            "stats": request.context_stats,
-            "inventory": context.inventory,
-            "base_inventory": context.base_inventory,
-            "announced_file_ids": sorted(context.announced_file_ids),
-            "metadata_anchored": context.metadata_anchored,
-            "files": sorted(context.allowed),
-            "metadata_index": context.metadata_index,
-            "accepted_count": context.accepted_count,
-            "summary_attempted": sorted(
-                context.history.attempted, key=lambda value: (value[0] or "", value[1])
-            ),
-            "summary_failed_snapshots": sorted(
-                context.history.failed_snapshots, key=lambda value: (value[0] or "", value[1])
-            ),
-            "input_budget": context.batch_input_budget,
-            "input_meter_version": context.batch_meter_version,
-            "memory_versions": context.memory_versions,
-            "memory_write_allowed": context.memory_write_allowed,
-        }
-        if context.new_chat:
-            manifest["input_message_ids"] = [] if replaces else list(context.prepared_inputs)
+    async def checkpoint_model(self, step_id, request, context, *, replaces=None):
+        parts = snapshots.Parts()
+        manifest = snapshots.freeze_view(request, context, parts)
         if replaces:
             manifest["replaces_step_id"] = replaces
 
         async def freeze(db):
-            if context.new_chat:
-                await self.store._conversation(
-                    db, self.auth, self.run["conversation_id"], lock=True
-                )
             run = await self.store.require_lease(db, self.lease)
-            await db.execute(
-                insert(execution_parts).on_conflict_do_nothing(),
-                [
-                    dict(
-                        run_id=self.lease.run_id,
-                        digest=digest,
-                        body=body,
-                        user_id=self.auth.user_id,
-                        tenant_id=self.auth.tenant_id,
-                    )
-                    for digest, body in parts.items()
-                ],
-            )
+            if not await execution_member_active(db, run):
+                raise ExecutionError(MEMBERSHIP_INACTIVE)
+            await parts.save(db, run)
             changed = await db.execute(
                 steps.update()
                 .where(
                     self._step(step_id),
                     steps.c.kind == "model",
+                    steps.c.inputs_accepted,
+                    steps.c.base_version == context.history.repository.base["version"],
                     steps.c.execution.is_(None),
                     steps.c.parent_step_id.is_not_distinct_from(replaces),
                 )
@@ -203,29 +163,20 @@ class RunExecution:
             )
             if not changed.rowcount:
                 raise interrupted()
-            if context.new_chat and replaces is None:
-                await self.store.consume_chat_inputs(
-                    db,
-                    run,
-                    step_id,
-                    context.prepared_inputs,
-                    context.prepared_inherited,
-                    context.prepared_existing,
-                )
+            await self.store.require_lease(db, self.lease)
 
-        if not context.new_chat:
-            async with self.store.transaction() as db:
-                await freeze(db)
-            return
         try:
             await self.store.run_retryable_transaction("checkpoint_model", freeze)
         except (sa.exc.DBAPIError, OSError, TimeoutError):
             async with self.store.engine.connect() as db:
+                await self.store.require_lease(db, self.lease)
                 saved = await db.scalar(sa.select(steps.c.execution).where(self._step(step_id)))
             if saved != json.loads(json.dumps(manifest)):
                 raise
 
-    async def record_context_stats(self, step_id, stats, redactions, *, missing_schedule_files=()):
+    async def record_context_stats(
+        self, step_id, stats, redactions, *, allowed, missing_schedule_files=()
+    ):
         async with self.store.transaction() as db:
             await self.store.require_lease(db, self.lease)
             previous = (
@@ -247,8 +198,30 @@ class RunExecution:
                     await self.store._event(db, self.lease.run_id, "context.stats", stats, step_id)
                 )["seq"]
             )
-            if redactions or missing_schedule_files:
-                attempt = await db.scalar(sa.select(steps.c.attempt).where(self._step(step_id)))
+            attempt, registrations, frozen_files = (
+                await db.execute(
+                    sa.select(
+                        steps.c.attempt, steps.c.attempt_registrations, steps.c.execution["files"]
+                    ).where(self._step(step_id))
+                )
+            ).one()
+            if registrations:
+                delta = dict(
+                    stats_seq=seq,
+                    removed_files=sorted(set(frozen_files or []) - allowed),
+                    redacted=[mid or source or call for mid, source, call, _ in redactions],
+                    missing_schedule_files=sorted(missing_schedule_files),
+                )
+                await db.execute(
+                    steps.update()
+                    .where(self._step(step_id))
+                    .values(
+                        attempt_registrations=[
+                            *registrations[:-1],
+                            dict(registrations[-1], send=delta),
+                        ]
+                    )
+                )
             if missing_schedule_files:
                 await write_best_effort_events(
                     db,
@@ -270,90 +243,68 @@ class RunExecution:
                     ],
                 )
             if redactions:
-                source_steps = dict(
-                    (
-                        await db.execute(
-                            sa.select(steps.c.tool_call_id, steps.c.id).where(
-                                steps.c.run_id == self.lease.run_id,
-                                steps.c.tool_call_id.in_(redactions),
-                            )
-                        )
-                    )
-                    .tuples()
-                    .all()
-                )
-                for call, file_id in redactions.items():
-                    await write_event(
-                        db,
-                        self.run,
-                        action="context_redacted",
-                        resource_type="file",
-                        resource_id=file_id,
-                        result="replaced",
-                        reason="file_access_revoked",
-                        run_id=self.lease.run_id,
-                        step_id=step_id,
-                        attempt=attempt,
-                        change_id=source_steps.get(call),
-                        event_seq=seq,
-                    )
+                await self._record_redactions(db, step_id, attempt, seq, redactions)
 
-    async def restore_model(self, step, rows):
-        manifest = step["execution"]
-        if (
-            manifest["version"] not in {1, 2}
-            or manifest.get("replaces_step_id") != step["parent_step_id"]
-        ):
-            raise interrupted()
-        parts = {manifest[key] for key in ("config", "system", "tools")}
-        parts.update(
-            digest for kind, digest in manifest["messages"] + manifest["current"] if kind == "part"
-        )
-        async with self.store.engine.connect() as db:
-            if manifest["version"] == 2:
-                consumed = list(
-                    await db.scalars(
-                        sa.select(messages.c.id)
-                        .where(
-                            messages.c.consumed_step_id == step["id"],
-                            messages.c.run_id == self.lease.run_id,
-                            self.store._scope(messages, self.auth),
-                        )
-                        .order_by(messages.c.position)
-                    )
-                )
-                if consumed != manifest.get("input_message_ids"):
-                    raise interrupted()
-            result = await db.execute(
-                sa.select(execution_parts.c.digest, execution_parts.c.body).where(
-                    execution_parts.c.run_id == self.lease.run_id,
-                    self.store._scope(execution_parts, self.auth),
-                    execution_parts.c.digest.in_(parts),
-                )
-            )
-            content = dict(result.tuples().all())
-        output_rows = {row["id"]: row for row in rows if row["position"] < step["position"]}
-
-        def restore(kind, identifier):
-            if kind == "part":
-                return ContextMessage.model_validate_json(content[identifier])
-            row = output_rows[identifier]
-            if kind != row["kind"] or row["state"] != "succeeded":
+    async def record_summary_redactions(self, step_id, attempt, redactions):
+        async with self.store.transaction() as db:
+            await self.store.require_lease(db, self.lease)
+            if not await db.scalar(sa.select(steps.c.id).where(self._step(step_id))):
                 raise interrupted()
-            return output_message(row)
+            event = await self.store._event(
+                db,
+                self.lease.run_id,
+                "context.summary_redacted",
+                {"attempt": attempt, "count": len(redactions)},
+                step_id,
+            )
+            await self._record_redactions(db, step_id, attempt, event["seq"], redactions)
 
-        try:
-            request = ModelRequest.model_validate(
-                dict(
-                    messages=[restore(*ref) for ref in manifest["messages"]],
-                    system_instruction=content[manifest["system"]],
-                    tools=json.loads(content[manifest["tools"]]),
-                    config=json.loads(content[manifest["config"]]),
-                    context_stats=manifest["stats"],
+    async def _record_redactions(self, db, step_id, attempt, seq, redactions):
+        # Historical ids travel with the frozen request. Only a current-Run
+        # result can be resolved by its Run-local call id.
+        current = {call for mid, _, call, _ in redactions if mid is None}
+        sources = {}
+        if current:
+            rows = await db.execute(
+                sa.select(steps.c.tool_call_id, messages.c.id, steps.c.id)
+                .join(messages, messages.c.source_step_id == steps.c.id)
+                .where(
+                    steps.c.run_id == self.lease.run_id,
+                    steps.c.tool_call_id.in_(current),
+                    messages.c.role == "tool",
+                    self.store._scope(messages, self.auth),
                 )
             )
-            return request, [restore(*ref) for ref in manifest["current"]]
-        except (KeyError, ValueError) as exc:
+            sources = {call: (mid, source) for call, mid, source in rows}
+        for mid, source, call, file_id in redactions:
+            if mid is None:
+                if call not in sources:
+                    raise interrupted()
+                mid, source = sources[call]
+            await write_event(
+                db,
+                self.run,
+                action="context_redacted",
+                resource_type="file",
+                resource_id=file_id,
+                result="replaced",
+                reason="file_access_revoked",
+                run_id=self.lease.run_id,
+                step_id=step_id,
+                attempt=attempt,
+                source_message_id=mid,
+                change_id=source,
+                event_seq=seq,
+            )
+
+    async def restore_model(self, step, rows, *, context=None):
+        try:
+            async with self.store.engine.connect() as db:
+                request, current, manifest = await snapshots.restore_view(db, self.run, step)
+            if context is not None:
+                context.restore_batch(request, current, manifest)
+            return request, current
+        except (KeyError, ValueError, TypeError) as exc:
             raise interrupted() from exc
 
     async def reserve_context_replacement(self, step_id, error):
@@ -368,7 +319,7 @@ class RunExecution:
                 source is None
                 or source["kind"] != "model"
                 or source["parent_step_id"] is not None
-                or source["output"] is not None
+                or source["output_message_id"] is not None
                 or source["execution"] is None
                 or source["first_output_at"] is not None
                 or await db.scalar(sa.select(self._step_event_exists(step_id, "message.delta")))
@@ -376,12 +327,23 @@ class RunExecution:
             ):
                 return False
             await self.store._finish_step(db, self.lease.run_id, step_id, "failed", error)
-            await self.store._insert_step(
+            replacement = await self.store._insert_step(
                 db,
                 run,
                 "model",
                 source["iteration"] + 1,
                 parent_step_id=step_id,
+            )
+            await db.execute(
+                steps.update()
+                .where(steps.c.id == replacement)
+                .values(
+                    base_version=source["base_version"],
+                    inputs_accepted=True,
+                    input_message_ids=[],
+                    increment_through=source["increment_through"],
+                    input_state=source["input_state"],
+                )
             )
             return True
 
@@ -426,10 +388,14 @@ class RunExecution:
     async def begin_attempt(self, step_id, max_attempts):
         async with self.store.transaction() as db:
             run = await self.store.require_lease(db, self.lease)
-            step = (await db.execute(sa.select(steps).where(self._step(step_id)))).mappings().one()
+            step = (
+                (await db.execute(sa.select(steps).where(self._step(step_id, pending=True))))
+                .mappings()
+                .one()
+            )
             if (
                 step["execution"] is None
-                or step["output"] is not None
+                or step["output_message_id"] is not None
                 or step["first_output_at"] is not None
             ):
                 raise interrupted()
@@ -445,11 +411,14 @@ class RunExecution:
                     return None, remaining
             if not await execution_member_active(db, run):
                 raise ExecutionError(MEMBERSHIP_INACTIVE)
-            attempt = step["attempt"] + int(step["attempt_token"] is not None)
+            starting = step["state"] == "pending"
+            attempt = 1 if starting else step["attempt"] + int(step["attempt_token"] is not None)
             await db.execute(
                 steps.update()
-                .where(self._step(step_id))
+                .where(self._step(step_id, pending=True))
                 .values(
+                    state="running",
+                    started_at=now.isoformat() if starting else step["started_at"],
                     attempt=attempt,
                     attempt_token=self.lease.token,
                     not_before=None,
@@ -459,6 +428,21 @@ class RunExecution:
                     ],
                 )
             )
+            if starting:
+                await self.store._event(
+                    db,
+                    self.lease.run_id,
+                    "step.started",
+                    dict(
+                        kind="tool",
+                        iteration=step["iteration"],
+                        attempt=attempt,
+                        parent_step_id=step["parent_step_id"],
+                        tool=step["tool_name"],
+                        tool_call_id=step["tool_call_id"],
+                    ),
+                    step_id,
+                )
             if self.run.get("recovery_seq") and step["attempt_token"] not in (
                 None,
                 self.lease.token,
@@ -524,12 +508,20 @@ class RunExecution:
         return authorized
 
     async def save_final_response(self, step_id, output, usage):
-        async with self.store.transaction() as db:
-            await self.store.require_lease(db, self.lease)
-            changed = await db.execute(
-                steps.update()
-                .where(self._step(step_id), steps.c.output.is_(None))
-                .values(output=output.model_dump_json(), usage=usage)
-            )
-            if not changed.rowcount:
-                raise interrupted()
+        scope = sa.and_(self._step(step_id), steps.c.kind == "model")
+        query = sa.select(result_text()).select_from(steps).where(scope)
+        try:
+            async with self.store.transaction() as db:
+                run = await self.store.require_lease(db, self.lease)
+                saved = await db.scalar(query)
+                if saved is None:
+                    await save_answer(db, run, step_id, output, usage)
+                    return
+                if ModelResponse.model_validate_json(saved) != output:
+                    raise interrupted()
+        except (sa.exc.DBAPIError, OSError, TimeoutError):
+            async with self.store.transaction() as db:
+                await self.store.require_lease(db, self.lease)
+                saved = await db.scalar(query)
+                if not saved or ModelResponse.model_validate_json(saved) != output:
+                    raise

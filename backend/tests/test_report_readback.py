@@ -27,7 +27,7 @@ from conftest import (
 from fastapi import Request
 from fastapi.responses import StreamingResponse
 from test_auth_sessions import PASSWORD, register
-from test_file_sharing import tool_outputs
+from test_file_sharing import current_tool_outputs, tool_outputs
 from test_step_recovery import execution, tool
 from test_worker_processes import (
     ProcessHarness,
@@ -63,7 +63,7 @@ class ReadbackUpstream(Upstream):
             if row["role"] == "user" and (row["content"] or "").startswith("P32 ")
         )
         self.requests[marker].append(body)
-        outputs = tool_outputs(body)
+        outputs = current_tool_outputs(body)
         reads = [result for key, result in outputs.items() if key.startswith("read")]
 
         async def stream():
@@ -198,7 +198,7 @@ async def test_staged_report_is_readable_only_in_its_run_and_survives_takeover(t
         assert tool_outputs(upstream.requests["attached"][-1])["read"]["text"] == REPORT
         for target, marker in ((room, "history-only"), (await conversation(h.client), "id-only")):
             assert (await review(h, target, marker))["state"] == "succeeded"
-            result = tool_outputs(upstream.requests[marker][-1])["read"]
+            result = current_tool_outputs(upstream.requests[marker][-1])["read"]
             assert result["warnings"] == ["file_not_available_to_this_run"] and "text" not in result
 
 

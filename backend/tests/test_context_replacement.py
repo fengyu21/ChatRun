@@ -20,6 +20,7 @@ from conftest import StubModel, auth, chat_chunk, conversation, running_app, sse
 from r04_fixtures import redis_container as redis_container
 from r04_fixtures import redis_settings, requires_redis
 from test_chat_history import inspect_message, receipt
+from test_context_compaction import is_summary, summary_segments
 from test_file_upload_http import live_api
 
 
@@ -27,7 +28,7 @@ async def allowed():
     return None
 
 
-# Seven fixture turns must exceed the 20% recent-history target but stay below 80%.
+# Keep the first business request below the trigger to isolate provider rejection.
 REPLACEMENT_WINDOW = 32_768
 
 
@@ -37,7 +38,7 @@ async def seed_history(client, room, store, settings):
         row = await store.claim_run("history-fixture", 30)
         context = await RunContext.load(store, StubModel(), ToolRegistry(), settings, row)
         step, request = await context.prepare_model_step(1, None)
-        await RunExecution(store, row).checkpoint_model(step, request, context, {})
+        await RunExecution(store, row).checkpoint_model(step, request, context)
         await store.succeed_run(row, step, "Old answer")
 
 
@@ -67,12 +68,16 @@ async def test_context_replacement_provider_contract(tmp_path, case, loop_mode):
 
     async def respond(request):
         body = json.loads(request.content)
-        if body["messages"][0]["content"].startswith("Build a concise factual"):
+        if is_summary(body):
             summaries.append(body)
             if case == "shrink":
                 summarizing.set()
                 await resume_summary.wait()
-            return reply("!" * 7000 if case == "no-savings" else "Condensed old history.")
+            if case == "no-savings":
+                # Repeating the actual selected range must never save space.
+                replaced, _ = summary_segments(body)
+                return reply("!".join(m["content"] for m in replaced) + "!" * 512)
+            return reply("Condensed old history.")
         business.append(body)
         if case == "generic-400":
             return reject("invalid_request_error")
@@ -138,11 +143,16 @@ async def test_context_replacement_provider_contract(tmp_path, case, loop_mode):
             assert replacement["iteration"] == rejected["iteration"] + 1
             input_row = await inspect_message(store, mid)
             assert input_row["consumed_step_id"] == rejected["id"] and input_row["history_seq"]
-            assert rejected["execution"]["input_message_ids"] == [mid]
+            assert rejected["input_message_ids"] == [mid]
             assert [
                 event["data"]["message_ids"] for event in trace if event["type"] == "inputs.applied"
             ] == [[mid]]
             assert len(summaries) == (0 if case == "no-history" else 1)
+            if case == "no-savings":
+                assert any(
+                    event["type"] == "context.summary" and event["data"]["outcome"] == "generated"
+                    for event in trace
+                )
             if case == "shrink":
                 assert terminal["state"] == "succeeded" and len(business) == 3
                 original_stats = next(
@@ -166,7 +176,7 @@ async def test_context_replacement_provider_contract(tmp_path, case, loop_mode):
                 )
                 assert len(business) == (2 if case == "reject-again" else 1)
             if len(business) >= 2:
-                assert replacement["execution"]["input_message_ids"] == []
+                assert replacement["input_message_ids"] == []
                 assert replacement["execution"]["replaces_step_id"] == rejected["id"]
                 assert len(json.dumps(business[1])) < len(json.dumps(business[0]))
     finally:
@@ -179,7 +189,7 @@ async def test_context_replacement_recovers_durable_boundary(tmp_path, monkeypat
 
     class Model(StubModel):
         async def complete(self, request):
-            if request.system_instruction.startswith("Build a concise factual"):
+            if request.context_stats.get("summary"):
                 queries.append("summary")
                 if cut == "summary-in-flight":
                     stopped.set()

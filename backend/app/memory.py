@@ -135,10 +135,15 @@ class ConversationMemory:
 
     async def model_versions(self, request):
         versions = dict(self.snapshot.versions) if self.snapshot else {}
+        # Historical receipts are evidence, not revisions observed by the current Run.
+        # Call ids can repeat across Runs; only local results resolve against this Run.
         calls = [
             result.tool_call_id
-            for result in request.tool_results
-            if result.name == MEMORY_TOOL and result.result.get("status") == "ok"
+            for message in request.messages
+            if message.message_id is None
+            and (result := message.tool_result) is not None
+            and result.name == MEMORY_TOOL
+            and result.result.get("status") == "ok"
         ]
         if not calls:
             return versions

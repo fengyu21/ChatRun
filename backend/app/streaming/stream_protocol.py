@@ -3,7 +3,7 @@
 import json
 from dataclasses import dataclass
 
-STREAM_VERSION = 2
+STREAM_VERSION = 3
 WORKER_FIELDS = {
     "run.state": ("state",),
     "run.recovered": ("reason",),

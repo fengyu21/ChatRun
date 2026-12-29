@@ -5,15 +5,15 @@
  */
 
 import { config, identityScope, storageKeys } from "./config.js?v=6";
-import { createApi } from "./api.js?v=18";
+import { createApi } from "./api.js?v=19";
 import { createStorage } from "./storage.js?v=14";
 import { createStore } from "./store.js";
-import { isTerminal } from "./runs.js?v=15";
+import { isTerminal } from "./runs.js?v=16";
 // 静态服务器按 URL 缓存模块，变更的模块和页面入口一起更新版本。
-import { createSession } from "./session.js?v=24";
+import { createSession } from "./session.js?v=25";
 import { createAuthView } from "./ui/auth-view.js";
 import { createTeamsView } from "./ui/teams.js";
-import { createChatView } from "./ui/chat-view.js?v=18";
+import { createChatView } from "./ui/chat-view.js?v=19";
 import { createComposer } from "./ui/composer.js?v=10";
 import { createDebugPanel } from "./ui/debug-panel.js?v=11";
 import { createSidebar } from "./ui/sidebar.js?v=7";

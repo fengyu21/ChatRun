@@ -1,6 +1,13 @@
 import json
 
-from app.agent.context_budget import fit_p1, max_fitting
+from app.agent.active_prefix import ActivePrefix
+from app.agent.context_budget import (
+    clip_result,
+    fit_p1,
+    history_message,
+    history_messages,
+    max_fitting,
+)
 from app.agent.model_wire import (
     INPUT_ESTIMATOR,
     INPUT_METER_VERSION,
@@ -12,9 +19,11 @@ from app.agent.model_wire import (
 )
 from app.agent.rolling_context import RollingContext
 from app.contracts import ContextMessage, ExecutionError, ModelConfig, ModelRequest, failure
-from app.db.context_history import ContextHistory
+from app.db.context_history import ContextHistory, HistoryBlock
+from app.db.execution import RunExecution
 from app.db.file_access import MARKDOWN_TYPE
 from app.db.run_lease import RunLease
+from app.db.snapshots import resume_base
 from app.db.store import encode
 from app.memory import MEMORY_TOOL, ConversationMemory
 
@@ -120,6 +129,9 @@ class RunContext:
             store, tools, settings, run, task_input, history, previous_task, calibrator=calibrator
         )
         history.prepare_send = context.prepare_send
+        history.project_history = context._project_history
+        if run.get("fencing_token", 0) > 1:
+            await resume_base(context)
         return context
 
     @property
@@ -132,16 +144,18 @@ class RunContext:
         self.batch_request = None
         self.batch_input_budget = self.settings.input_budget
         self.batch_meter_version = INPUT_METER_VERSION
-        if self.new_chat:
-            await self._prepare_chat_inputs(remaining_tool_calls)
-        else:
-            await self._prepare_task_inputs(remaining_tool_calls)
-        # 补充输入先入库，摘要与预算事件归到即将发出的业务模型 Step。
+        execution = RunExecution(self.store, self.run)
         if step_id is None:
-            step_id = await self.store.start_step(self.run, "model", iteration)
+            if self.new_chat:
+                await self._prepare_chat_inputs(remaining_tool_calls)
+            else:
+                await self._prepare_task_inputs(remaining_tool_calls)
+            await self.history.refresh()
+            step_id = await execution.accept_model(self, iteration)
+        else:
+            self.remaining_tools = remaining_tool_calls
+            await execution.restore_admission(self, step_id)
         request = await self._build_request(step_id)
-        if self.new_chat:
-            request = await self._append_late_inputs(request)
         if close_epoch is not None and close_epoch == self.input_epoch:
             request.config = request.config.model_copy(update={"loop_closing": True})
             request.messages = request.messages + [
@@ -230,8 +244,17 @@ class RunContext:
         else:
             pre_docs = self._unannounced_documents(self.inventory + document_metadata(inherited))
 
+            prior = self.current
+            base = self.history.repository.base
+            if candidates and base and base["checkpoint_id"]:
+                await self.history.refresh()
+                positions = await self.history.repository.active_positions()
+                prior = ActivePrefix(positions).visible(
+                    self.current, self.history.snapshot.checkpoint
+                )
+
             def fits(count):
-                current = self.current.copy()
+                current = prior.copy()
                 known = set(self.announced_file_ids)
                 if pre_docs:
                     current.append(self._attachment_reference(None, pre_docs))
@@ -298,44 +321,6 @@ class RunContext:
         )
         self.inventory = list(inventory.values())
 
-    async def _append_late_inputs(self, request):
-        candidates, _ = await self.store.prepare_chat_inputs(self.run)
-        extra = candidates[len(self.prepared_inputs) :]
-        limit = request.context_stats["input_limit_tokens"]
-        outgoing = request.messages.copy()
-        added = []
-        known = set(self.announced_file_ids)
-        scale = self.calibrator.scale
-        for candidate, rows in extra:
-            docs = self._unannounced_documents(document_metadata(rows), known)
-            messages = self._candidate_messages(candidate, rows)
-            if docs:
-                messages.insert(0, self._attachment_reference(None, docs))
-            updated = request.model_copy(update={"messages": outgoing + messages})
-            raw_size = input_size(updated)
-            estimated_tokens = apply_scale(raw_size.estimated_tokens, scale)
-            if estimated_tokens > limit:
-                break
-            self._include_chat_input(candidate, rows)
-            added.extend(messages)
-            known.update(row["id"] for row in docs)
-            outgoing = updated.messages
-            request = updated
-            request.context_stats = dict(
-                request.context_stats,
-                messages=len(outgoing),
-                characters=raw_size.characters,
-                input_wire_bytes=raw_size.wire_bytes,
-                estimated_input_tokens=estimated_tokens,
-                raw_estimated_tokens=raw_size.estimated_tokens,
-                calibration_scale=round(scale, 4),
-            )
-        if added:
-            self.current = self.current + added
-            self.announced_file_ids.update(known)
-            self._merge_prepared_files()
-        return request
-
     def _memory_can_write(self):
         if self.run["trigger"] != "message":
             return False
@@ -363,6 +348,7 @@ class RunContext:
 
     def restore_batch(self, request, current, manifest):
         self.current = current
+        self.history.clip_limits = dict(manifest.get("clip_limits", {}))
         self.inventory = manifest["inventory"]
         self.base_inventory = list(manifest.get("base_inventory", manifest["inventory"]))
         self.announced_file_ids = set(
@@ -373,11 +359,10 @@ class RunContext:
         self.metadata_index = manifest["metadata_index"]
         self.accepted_count = manifest["accepted_count"]
         self.history.attempted = {
-            (parent, tuple(positions)) for parent, positions in manifest["summary_attempted"]
+            (parent, digest) for parent, digest in manifest["summary_attempted"]
         }
         self.history.failed_snapshots = {
-            (parent, tuple(positions))
-            for parent, positions in manifest.get("summary_failed_snapshots", [])
+            (parent, digest) for parent, digest in manifest.get("summary_failed_snapshots", [])
         }
         self.batch_request = request
         self.batch_input_budget = manifest["input_budget"]
@@ -390,10 +375,19 @@ class RunContext:
             await self.store.step_event(self.lease, step_id, "context.summary", data)
 
         fixed = self._checked_fixed_request()
+        await self._bind_active(step_id)
+        self._bind_summary(step_id)
         await self.history.refresh()
-        await self.history.compress(fixed, emit)
-        if self.history.summary_calls:
-            await self._refresh_inventory(include_prepared=self.new_chat)
+        if getattr(self, "resumed_compaction", False):
+            self.history.reason = "checkpoint_reused"
+            self.history.candidate_tokens = measure_input(fixed, scale=self.calibrator.scale)[1]
+            self.history.summary_calls = 0
+            self.history.committed = True
+            self.resumed_compaction = False
+        else:
+            await self.history.compress(fixed, emit)
+        if self.history.summary_calls or self.history.committed:
+            await self._refresh_inventory()
             if self.metadata_anchored:
                 new_docs = self._unannounced_documents(self.inventory)
                 if new_docs:
@@ -401,6 +395,7 @@ class RunContext:
                     self.announced_file_ids.update(row["id"] for row in new_docs)
             fixed = self._checked_fixed_request()
         request = self.history.request(fixed)
+        self._retain_limits()
         if any(message.role == "memory" for message in request.messages):
             bare = request.model_copy(
                 update={"messages": [m for m in request.messages if m.role != "memory"]}
@@ -417,9 +412,12 @@ class RunContext:
     async def prepare_replacement(self, execution, step, source, frozen, remaining_tools):
         # This step only rebuilds the already consumed input. Leave the append queue alone.
         step_id = step["id"]
+        self.history.repository.step_id = step_id
         checkpoint_id = "ctx_replacement_" + step_id.removeprefix("step_")
         await execution.authorize_summary()
         await self._refresh_inventory()
+        await self._bind_active(step_id)
+        self._bind_summary(step_id)
         await self.history.refresh(force=True)
         fixed = self._fixed_request(
             self.current, remaining_tools, self.base_inventory, self.metadata_index
@@ -457,7 +455,10 @@ class RunContext:
                 self.history.reason = "checkpoint_reused"
                 self.history.summary_calls = 0
                 self.history.committed = True
+            if self.memory and self.memory.snapshot:
+                fixed = self.memory.snapshot.apply(fixed)
             request = self.history.request(fixed)
+            self._retain_limits()
             estimate = measure_input(request, scale=self.calibrator.scale)[1]
             limit = min(self.batch_input_budget, request.context_stats["input_limit_tokens"])
             if before is not None and estimate < before and estimate <= limit:
@@ -487,20 +488,81 @@ class RunContext:
 
     @staticmethod
     def redactions(request):
-        return {
-            result.tool_call_id: result.result["file_id"]
-            for result in request.tool_results
-            if result.name == "read_document" and result.result.get("warning") == REVOKED_DOCUMENT
-        }
+        return RunContext._redacted_messages(request.messages)
 
-    def _refresh_document_message(self, message):
+    @staticmethod
+    def _redacted_messages(messages):
+        return [
+            (message.message_id, message.source_step_id, tool.tool_call_id, tool.result["file_id"])
+            for message in messages
+            if (tool := message.tool_result)
+            and tool.name == "read_document"
+            and tool.result.get("warning") == REVOKED_DOCUMENT
+        ]
+
+    def _limit_receipt(self, message):
+        limit = self.history.clip_limits.get(message.source_step_id)
+        if limit is None or not message.tool_result:
+            return message
+        return message.model_copy(update={"tool_result": clip_result(message.tool_result, limit)})
+
+    def _retain_limits(self):
+        if self.history.clip_limits:
+            self.current = [self._limit_receipt(m) for m in self.current]
+
+    def _project_history(self, blocks, allowed=None):
+        allowed = self.allowed if allowed is None else allowed
+        projected = []
+        for block in blocks:
+            rows = []
+            for row in block.rows:
+                if row.get("tool_result"):
+                    original = history_message(row)
+                    checked = self._limit_receipt(self._refresh_document_message(original, allowed))
+                    if checked is not original:
+                        row = dict(row, tool_result=checked.tool_result.model_dump())
+                rows.append(row)
+            projected.append(HistoryBlock(rows, block.file_ids & allowed, block.ended))
+        return projected
+
+    async def _bind_active(self, step_id):
+        if self.settings.context_policy == "rolling":
+            positions = await self.history.repository.active_positions(step_id)
+            self.history.active = ActivePrefix(positions, not self.new_chat)
+
+    def _bind_summary(self, step_id):
+        async def prepare(blocks, attempt, *, membership_authorized):
+            ids = {file_id for block in blocks for file_id in block.file_ids}
+            ids.update(
+                tool.result["file_id"]
+                for message in history_messages(blocks)
+                if (tool := message.tool_result)
+                and tool.name == "read_document"
+                and tool.result.get("file_id")
+            )
+            allowed = await self.history.repository.summary_documents(
+                ids,
+                check_membership=not membership_authorized,
+            )
+            projected = self._project_history(blocks, allowed)
+            redactions = self._redacted_messages(history_messages(projected))
+            if redactions:
+                await RunExecution(self.store, self.run).record_summary_redactions(
+                    step_id, attempt, redactions
+                )
+            return projected
+
+        self.history.prepare_summary = prepare
+
+    def _refresh_document_message(self, message, allowed=None):
+        allowed = self.allowed if allowed is None else allowed
         tool = message.tool_result
         if tool and tool.name == "read_document":
             result = tool.result
             file_id = result.get("file_id")
             if (
                 file_id
-                and file_id not in self.allowed
+                and file_id not in allowed
                 and (result.get("pages") or result.get("name") or result.get("text"))
             ):
                 revoked = tool.model_copy(
@@ -518,7 +580,7 @@ class RunContext:
                     marker = marker.lstrip()
                 if tail.startswith(marker):
                     old = json.loads(tail.removeprefix(marker))
-                    visible = [row for row in old if row["id"] in self.allowed]
+                    visible = [row for row in old if row["id"] in allowed]
                     if visible != old:
                         return message.model_copy(
                             update={"content": f"{prefix}{marker}{encode(visible)}"}
@@ -576,7 +638,7 @@ class RunContext:
             )
         return updated
 
-    async def _refresh_inventory(self, *, check_membership=True, include_prepared=False):
+    async def _refresh_inventory(self, *, check_membership=True):
         rows = (
             await self.store.workspace.run_documents(self.run, check_membership=check_membership)
             if self.store.workspace
@@ -584,14 +646,7 @@ class RunContext:
         )
         db_allowed = {row["id"] for row in rows}
         inventory = {row["id"]: row for row in document_metadata(rows)}
-        if include_prepared:
-            self.prepared_existing = set(db_allowed)
-            self.allowed = db_allowed | set(self.prepared_files)
-            inventory.update(
-                (row["id"], row) for row in document_metadata(self.prepared_files.values())
-            )
-        else:
-            self.allowed = db_allowed
+        self.allowed = db_allowed
         missing = set(self.run.get("snapshot_attachment_ids") or ()) - self.allowed
         if self.run["trigger"] == "schedule":
             self.missing_schedule_files = missing
@@ -665,7 +720,7 @@ class RunContext:
             self.current, self.remaining_tools, self.base_inventory, self.metadata_index
         )
         if (
-            self.settings.context_policy != "p1"
+            self.settings.context_policy == "full"
             and measure_input(fixed, scale=self.calibrator.scale)[1] > self.settings.input_budget
         ):
             raise failure(
@@ -676,17 +731,33 @@ class RunContext:
             )
         return fixed
 
-    def append_calls(self, output):
+    def append_calls(self, output, step_id):
         self.current.append(
-            ContextMessage(role="assistant", content=output.text, tool_calls=output.tool_calls)
+            ContextMessage(
+                role="assistant",
+                source_step_id=step_id,
+                content=output.text,
+                tool_calls=output.tool_calls,
+            )
         )
 
-    def append_result(self, result):
-        self.current.append(ContextMessage(role="tool", tool_result=result))
+    def append_result(self, result, step_id):
+        self.current.append(ContextMessage(role="tool", source_step_id=step_id, tool_result=result))
+
+    def _minimum_batch(self):
+        declaration = max((i for i, m in enumerate(self.current) if m.tool_calls), default=0)
+        latest = max((i for i, m in enumerate(self.current) if m.role == "user"), default=0)
+        return [
+            m.model_copy(update={"tool_result": clip_result(m.tool_result, 0)})
+            if m.tool_result
+            else m
+            for i, m in enumerate(self.current)
+            if i >= declaration or i == latest or m.role == "reference"
+        ]
 
     def tool_input_headroom(self, remaining_in_run):
         request = self._fixed_request(
-            self.current, remaining_in_run, self.base_inventory, self.metadata_index
+            self._minimum_batch(), remaining_in_run, self.base_inventory, self.metadata_index
         )
         if self.batch_request is not None:
             frozen_memory = [

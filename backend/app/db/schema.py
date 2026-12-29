@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.contracts import DEFAULT_FILE_QUOTA_BYTES
 
-SCHEMA_REVISION = "0027_scheduler_quota"
+SCHEMA_REVISION = "0029_run_bases"
 metadata = sa.MetaData()
 history_sequence = sa.Sequence("messages_history_seq", metadata=metadata, cache=1)
 RUN_TRIGGERS = "trigger IN ('message','schedule','task','rerun')"
@@ -193,6 +193,29 @@ messages = sa.Table(
     sa.Column("pending_input", sa.Boolean, nullable=False, server_default=sa.false()),
     sa.Column("history_seq", sa.BigInteger),
     sa.Column("consumed_step_id", sa.Text),
+    sa.Column("source_step_id", sa.Text),
+    sa.Column("tool_calls", JSONB(none_as_null=True)),
+    sa.Column("tool_result", JSONB(none_as_null=True)),
+    sa.Column("published", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.ForeignKeyConstraint(
+        ["source_step_id", "run_id", "tenant_id", "user_id"],
+        ["steps.id", "steps.run_id", "steps.tenant_id", "steps.user_id"],
+        name="messages_source_step_fk",
+    ),
+    sa.UniqueConstraint("source_step_id", name="messages_source_step_key"),
+    sa.UniqueConstraint("id", "source_step_id", name="messages_output_source_key"),
+    sa.CheckConstraint(
+        "(NOT published OR (role = 'assistant' AND history_seq IS NOT NULL)) "
+        "AND (role = 'user' OR submitted_attachment_ids IS NULL) "
+        "AND ((role IN ('assistant','tool')) = (source_step_id IS NOT NULL)) "
+        "AND (tool_calls IS NULL OR (role = 'assistant' AND "
+        "jsonb_typeof(tool_calls) = 'array' AND tool_calls <> '[]'::jsonb)) "
+        "AND ((role = 'tool') = (tool_result IS NOT NULL)) "
+        "AND (tool_result IS NULL OR (jsonb_typeof(tool_result) = 'object' "
+        "AND tool_result ?& ARRAY['name','tool_call_id','result'] "
+        "AND jsonb_typeof(tool_result->'result') = 'object'))",
+        name="messages_output_fields",
+    ),
     sa.Column("idempotency_key", sa.Text),
     sa.Column("request_fingerprint", sa.Text),
     sa.Column("submitted_attachment_ids", JSONB),
@@ -213,7 +236,7 @@ messages = sa.Table(
         ["steps.id", "steps.run_id", "steps.tenant_id", "steps.user_id"],
         name="messages_consumed_step_fk",
     ),
-    sa.CheckConstraint("role IN ('user','assistant')", name="message_role"),
+    sa.CheckConstraint("role IN ('user','assistant','tool','runtime')", name="message_role"),
     sa.CheckConstraint("NOT pending_input OR role = 'user'", name="pending_user_input"),
     sa.UniqueConstraint("id", "tenant_id", "user_id", "conversation_id"),
     sa.ForeignKeyConstraint(
@@ -227,7 +250,7 @@ sa.Index(
     "messages_run_assistant_key",
     messages.c.run_id,
     unique=True,
-    postgresql_where=messages.c.role == "assistant",
+    postgresql_where=messages.c.published,
 )
 sa.Index(
     "messages_pending_run_idx",
@@ -288,6 +311,64 @@ runs.append_constraint(
         initially="DEFERRED",
     )
 )
+run_bases = sa.Table(
+    "run_bases",
+    metadata,
+    sa.Column("run_id", sa.Text, primary_key=True),
+    sa.Column("version", sa.Integer, primary_key=True),
+    sa.Column("tenant_id", sa.Text, nullable=False),
+    sa.Column("user_id", sa.Text, nullable=False),
+    sa.Column("conversation_id", sa.Text, nullable=False),
+    sa.Column("cutoff", sa.BigInteger, nullable=False),
+    sa.Column("policy", sa.Text, nullable=False),
+    sa.Column("rules_version", sa.Text, nullable=False),
+    sa.Column("checkpoint_id", sa.Text),
+    sa.Column("checkpoint_policy", sa.Text),
+    sa.Column("uncovered_ranges", JSONB, nullable=False, server_default=sa.text("'[]'::jsonb")),
+    sa.Column("system_digest", sa.Text, nullable=False),
+    sa.Column("tools_digest", sa.Text, nullable=False),
+    sa.Column("config_digest", sa.Text, nullable=False),
+    sa.Column("memory_digest", sa.Text),
+    sa.Column("task_input_digest", sa.Text),
+    sa.Column("previous_task_digest", sa.Text),
+    sa.Column("parent_version", sa.Integer),
+    sa.Column("cause", sa.Text, nullable=False),
+    sa.Column("created_at", sa.Text, nullable=False),
+    sa.CheckConstraint("version >= 0", name="run_bases_version"),
+    sa.CheckConstraint(
+        "(version=0 AND parent_version IS NULL AND cause='start') OR "
+        "(version>0 AND parent_version IS NOT NULL AND parent_version=version-1 "
+        "AND cause='compaction')",
+        name="run_bases_parent",
+    ),
+    sa.CheckConstraint(
+        "(checkpoint_id IS NULL) = (checkpoint_policy IS NULL)", name="run_bases_checkpoint"
+    ),
+    sa.CheckConstraint("cause IN ('start','compaction')", name="run_bases_cause"),
+    sa.CheckConstraint("cutoff >= 0", name="run_bases_cutoff"),
+    sa.ForeignKeyConstraint(
+        ["run_id", "parent_version"],
+        ["run_bases.run_id", "run_bases.version"],
+        name="run_bases_parent_fk",
+    ),
+    sa.ForeignKeyConstraint(
+        ["run_id", "tenant_id", "user_id", "conversation_id"],
+        ["runs.id", "runs.tenant_id", "runs.user_id", "runs.conversation_id"],
+        name="run_bases_run_fk",
+        ondelete="CASCADE",
+    ),
+    sa.ForeignKeyConstraint(
+        ["checkpoint_id", "conversation_id", "tenant_id", "user_id", "checkpoint_policy"],
+        [
+            "context_checkpoints.id",
+            "context_checkpoints.conversation_id",
+            "context_checkpoints.tenant_id",
+            "context_checkpoints.user_id",
+            "context_checkpoints.policy",
+        ],
+        name="run_bases_checkpoint_fk",
+    ),
+)
 steps = sa.Table(
     "steps",
     metadata,
@@ -302,15 +383,47 @@ steps = sa.Table(
     sa.Column("tool_name", sa.Text),
     sa.Column("parent_step_id", sa.Text),
     sa.Column("tool_call_id", sa.Text),
-    sa.Column("started_at", sa.Text, nullable=False),
+    sa.Column("started_at", sa.Text),
     sa.Column("finished_at", sa.Text),
     sa.Column("error", JSONB),
     sa.Column("usage", JSONB),
     sa.Column("position", sa.BigInteger, sa.Identity(), nullable=False, unique=True),
     sa.UniqueConstraint("id", "run_id", "tenant_id", "user_id"),
     sa.Column("execution", JSONB),
-    sa.Column("output", sa.Text),
+    sa.Column("output_message_id", sa.Text),
+    sa.Column("output_meta", JSONB),
+    sa.ForeignKeyConstraint(
+        ["output_message_id", "id"],
+        ["messages.id", "messages.source_step_id"],
+        name="steps_output_message_fk",
+        use_alter=True,
+        deferrable=True,
+        initially="DEFERRED",
+    ),
     sa.Column("attempt_token", sa.BigInteger),
+    sa.Column("base_version", sa.Integer),
+    sa.Column("inputs_accepted", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("input_message_ids", JSONB),
+    sa.Column("increment_through", sa.BigInteger),
+    sa.Column("input_state", JSONB),
+    sa.CheckConstraint(
+        "(NOT inputs_accepted OR (kind = 'model' AND input_message_ids IS NOT NULL "
+        "AND jsonb_typeof(input_message_ids) = 'array' AND increment_through IS NOT NULL "
+        "AND base_version IS NOT NULL AND input_state IS NOT NULL "
+        "AND jsonb_typeof(input_state)='object')) "
+        "AND (inputs_accepted OR input_message_ids IS NULL)",
+        name="steps_input_acceptance",
+    ),
+    sa.CheckConstraint(
+        "increment_through IS NULL OR (increment_through >= 0 AND "
+        "((increment_through = 0) OR inputs_accepted))",
+        name="steps_increment_through",
+    ),
+    sa.ForeignKeyConstraint(
+        ["run_id", "base_version"],
+        ["run_bases.run_id", "run_bases.version"],
+        name="steps_base_version_fk",
+    ),
     sa.Column("first_output_at", sa.DateTime(timezone=True)),
     sa.Column("not_before", sa.DateTime(timezone=True)),
     sa.Column("retry_wait", sa.Double, nullable=False, server_default="0"),
@@ -318,7 +431,17 @@ steps = sa.Table(
     sa.Column("attempt_registrations", JSONB),
     sa.CheckConstraint("kind IN ('model','tool')", name="step_kind"),
     sa.CheckConstraint("first_output_at IS NULL OR kind = 'model'", name="step_first_output_kind"),
-    sa.CheckConstraint("state IN ('running','succeeded','failed','cancelled')", name="step_state"),
+    sa.CheckConstraint(
+        "state IN ('pending','running','succeeded','failed','cancelled')", name="step_state"
+    ),
+    sa.CheckConstraint(
+        "(attempt > 0 AND started_at IS NOT NULL AND state <> 'pending') OR "
+        "(attempt = 0 AND started_at IS NULL AND kind = 'tool' AND "
+        "(state IN ('pending','failed','cancelled') OR "
+        "(state = 'succeeded' AND output_message_id IS NOT NULL)) "
+        "AND parent_step_id IS NOT NULL AND tool_call_id IS NOT NULL AND attempt_token IS NULL)",
+        name="step_attempt_state",
+    ),
     sa.ForeignKeyConstraint(
         ["run_id", "tenant_id", "user_id"],
         ["runs.id", "runs.tenant_id", "runs.user_id"],
@@ -414,7 +537,7 @@ sa.Index(
     steps.c.run_id,
     steps.c.tool_call_id,
     unique=True,
-    postgresql_where=sa.and_(steps.c.kind == "tool", steps.c.execution.is_not(None)),
+    postgresql_where=steps.c.kind == "tool",
 )
 
 execution_parts = sa.Table(
@@ -755,6 +878,7 @@ authorization_audit = sa.Table(
     sa.Column("reason", sa.Text),
     sa.Column("owner_user_id", sa.Text),
     sa.Column("target_user_id", sa.Text),
+    sa.Column("source_message_id", sa.Text),
     sa.Column("change_id", sa.Text),
     sa.Column("member_grant_id", sa.Text),
     sa.Column("tenant_grant_id", sa.Text),
@@ -926,9 +1050,7 @@ def database_engine(
     )
 
 
-def scheduler_lock_engine(
-    database_url: str, schema: str = "public", *, timeout: float = 10
-):
+def scheduler_lock_engine(database_url: str, schema: str = "public", *, timeout: float = 10):
     """Dedicated NullPool AUTOCOMMIT engine for session-scoped scheduler advisory locks."""
     url = _asyncpg_url(database_url, schema)
     return create_async_engine(

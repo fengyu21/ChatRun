@@ -20,8 +20,8 @@ if mode == "memory-effect":
 elif mode == "legacy-manifest":
     original_checkpoint = RunExecution.checkpoint_model
 
-    async def checkpoint(self, step_id, request, context, references):
-        await original_checkpoint(self, step_id, request, context, references)
+    async def checkpoint(self, step_id, request, context):
+        await original_checkpoint(self, step_id, request, context)
         mark("p45-held", {"run_id": self.lease.run_id, "step_id": step_id})
         await barrier("p45-continue")
 

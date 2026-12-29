@@ -20,6 +20,7 @@ class RedisDelivery:
         self.degraded = degraded_run is not None
         self.cursor = 0
         self.covered = frozenset()
+        self.active_model = None
         self.pg_boundary = 0
 
     def follow(self, run_id, generation):
@@ -28,6 +29,7 @@ class RedisDelivery:
         if (run_id, generation) != (self.run_id, self.generation):
             self.cursor = 0
             self.covered = frozenset()
+            self.active_model = None
             self.pg_boundary = 0
         self.run_id, self.generation = run_id, generation
 
@@ -62,12 +64,12 @@ class RedisDelivery:
             try:
                 entries = await self.read()
                 active = baseline["active_step"] or {}
-                known_model = active.get("stepId") if active.get("kind") == "model" else None
+                self.active_model = active.get("stepId") if active.get("kind") == "model" else None
                 for entry in entries:
                     event = WorkerEvent.decode(entry.payload)
                     if (
                         event.kind == "message.delta"
-                        and event.step_id == known_model
+                        and event.step_id == self.active_model
                         and event.step_id not in self.covered
                     ):
                         replayed.append(event.data["text"])
@@ -105,9 +107,18 @@ class RedisDelivery:
             if event.kind == "message.delta":
                 if event.step_id in self.covered:
                     continue
+                if event.step_id != self.active_model:
+                    # A Step transition raced the PG snapshot. Rebase from PG
+                    # before replaying any text from the new Step.
+                    calibrate = True
+                    continue
                 self.streams.statistics["deltas_verified"] += 1
             elif event.pg_seq <= self.pg_boundary:
                 continue
+            elif event.kind in {"step.started", "step.finished"}:
+                calibrate = True
+                if event.kind == "step.started" or event.step_id == self.active_model:
+                    self.active_model = None
             frames.append(
                 event.wire()
                 | {

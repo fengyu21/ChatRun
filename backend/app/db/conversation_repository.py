@@ -13,6 +13,7 @@ from app.db.schema import (
     deleted_schedule_keys,
     idempotency_keys,
     messages,
+    run_bases,
     run_events,
     runs,
     schedules,
@@ -94,7 +95,7 @@ class ConversationRepositoryMixin:
                     child.delete().where(self._scope(child, auth), child.c.run_id.in_(run_ids))
                 )
             # 输入消息与 Run 的相互引用在事务结束时统一校验。
-            for table in (context_checkpoints, runs):
+            for table in (run_bases, context_checkpoints, runs):
                 await db.execute(table.delete().where(in_conversation(table)))
             await self.record_deleted_schedule_keys(db, in_conversation(schedules))
             for table in (schedules, tasks):
@@ -235,7 +236,7 @@ class ConversationRepositoryMixin:
                 sa.select(runs.c.id, messages.c.id.label("message_id"))
                 .outerjoin(
                     messages,
-                    sa.and_(messages.c.run_id == runs.c.id, messages.c.role == "assistant"),
+                    sa.and_(messages.c.run_id == runs.c.id, messages.c.published),
                 )
                 .where(
                     self._scope(runs, auth),

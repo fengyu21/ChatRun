@@ -92,6 +92,7 @@ async def test_local_terminal_saves_the_current_visible_attempt_prefix(
         assert formal["content"] == "Published buffered" and formal["interrupted"] is True
         (step,) = await store.list_steps(rid)
         assert step["first_output_at"] is None and step["attempt"] == 1
+        assert step["output_message_id"] is None and step["output"] is None
 
 
 @requires_redis

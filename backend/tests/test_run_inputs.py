@@ -203,9 +203,15 @@ async def test_supplement_that_exceeds_remaining_input_budget_is_forwarded(tmp_p
         assert (await wait_run(client, run_id))["state"] == "succeeded"
         followup = (await persisted_events(api.state.store, run_id))[-1]["data"]["followup_run_id"]
         assert (await wait_run(client, followup))["state"] == "succeeded"
-        business = [context for context in model.contexts if context.tools]
+        business = [
+            context for context in model.contexts if not context.context_stats.get("summary")
+        ]
         assert len(business) == 3
         assert all(m.content != text for m in business[1].messages)
         assert business[2].messages[-1].content == text
-        summaries = [context for context in model.contexts if not context.tools]
-        assert all(text not in (m.content or "") for context in summaries for m in context.messages)
+        summaries = [context for context in model.contexts if context.context_stats.get("summary")]
+        # Only the successor may include this newly admitted question as a reference.
+        for summary in summaries:
+            assert summary.config.loop_closing
+            assert summary.tools == business[2].tools
+            assert model.contexts.index(summary) > model.contexts.index(business[1])

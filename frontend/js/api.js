@@ -116,17 +116,28 @@ export function createApi({ baseUrl, getPrincipal = () => null, onIdentityProble
     acceptTeamInvitation: (id) => request(`/team-invitations/${encodeURIComponent(id)}/accept`, { method: "POST" }),
     listConversations: async () => requireList(await request("/conversations"), "conversations"),
     /** POST /conversations */
-    createConversation: () => request("/conversations", { method: "POST", body: {} }),
+    createConversation: async () => requireChat(await request("/conversations", { method: "POST", body: {} })),
     /** GET /conversations/{id} — also the ownership check for a stored conversation. */
-    getConversation: (conversationId) =>
-      request(`/conversations/${encodeURIComponent(conversationId)}`),
+    getConversation: async (conversationId) =>
+      requireChat(await request(`/conversations/${encodeURIComponent(conversationId)}`)),
     deleteConversation: (id) => request(`/conversations/${encodeURIComponent(id)}`, { method: "DELETE" }),
     /** GET /conversations/{id}/messages */
     listMessages: async (conversationId) => {
-      const payload = await request(
-        `/conversations/${encodeURIComponent(conversationId)}/messages`,
-      );
-      return Array.isArray(payload?.messages) ? payload.messages : [];
+      const messages = [];
+      const cursors = new Set();
+      const query = new URLSearchParams({ limit: 100 });
+      for (;;) {
+        const payload = await request(`/conversations/${encodeURIComponent(conversationId)}/messages?${query}`);
+        const page = requireList(payload, "messages");
+        messages.push(...page);
+        const after = payload.next_after;
+        if (after == null) return messages;
+        if (!after || after !== page.at(-1)?.id || cursors.has(after)) {
+          throw new ApiError("Invalid message cursor", { status: 200 });
+        }
+        cursors.add(after);
+        query.set("after", after);
+      }
     },
     conversationStatus: (id) => request(`/conversations/${encodeURIComponent(id)}/status`),
     submitMessage: ({ conversationId, message, attachmentIds, idempotencyKey }) =>
@@ -192,7 +203,7 @@ export function createApi({ baseUrl, getPrincipal = () => null, onIdentityProble
     cancelRun: (id) => request(`/runs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
     getRunTrace: (id, signal) => request(`/runs/${encodeURIComponent(id)}/trace`, { signal }),
     fetchConversationStream: async (id, { signal, degradedRun } = {}) => {
-      const query = `?stream_version=2${degradedRun ? `&degraded_run=${encodeURIComponent(degradedRun)}` : ""}`;
+      const query = `?stream_version=3${degradedRun ? `&degraded_run=${encodeURIComponent(degradedRun)}` : ""}`;
       const response = await request(`/conversations/${encodeURIComponent(id)}/stream${query}`, {
         signal, json: false, timeoutMs: 0, headers: { Accept: "text/event-stream" },
       });
@@ -200,6 +211,15 @@ export function createApi({ baseUrl, getPrincipal = () => null, onIdentityProble
       return response;
     },
   };
+}
+
+function requireChat(payload) {
+  if (payload?.chat_protocol !== 3 || payload.conversation_stream_version !== 3) {
+    throw new ApiError("对话协议版本不兼容，请刷新页面。", {
+      status: 200, code: "stream_version_unsupported",
+    });
+  }
+  return payload;
 }
 
 function requireList(payload, name) {

@@ -8,7 +8,6 @@ import sqlalchemy as sa
 from app.agent.context import RunContext
 from app.agent.tools import ToolRegistry
 from app.db import store as store_module
-from app.db.execution import RunExecution
 from app.db.run_lease import LeaseLost, RunCancelled
 from app.db.schema import execution_parts, messages, run_events, runs, steps
 from conftest import StubModel, conversation, headers, running_app
@@ -125,18 +124,10 @@ async def test_chat_checkpoint_retry_stops_without_committing(
         assert run["conversation_id"] == cid
         rid = run["id"]
         context = await RunContext.load(store, StubModel(), ToolRegistry(), api.state.settings, run)
-        step_id, request = await context.prepare_model_step(1, 0)
-        assert list(context.prepared_inputs) == [mid]
 
         async def assert_unconsumed():
             async with store.engine.connect() as db:
-                step = (
-                    (await db.execute(sa.select(steps).where(steps.c.id == step_id)))
-                    .mappings()
-                    .one()
-                )
-                assert step["execution"] is None
-                assert step["attempt"] == 1
+                assert not await db.scalar(sa.select(steps.c.id).where(steps.c.run_id == rid))
                 assert not await db.scalar(
                     sa.select(sa.exists().where(execution_parts.c.run_id == rid))
                 )
@@ -174,9 +165,7 @@ async def test_chat_checkpoint_retry_stops_without_committing(
 
         monkeypatch.setattr(store, "consume_chat_inputs", serialization_failure)
         monkeypatch.setattr(store_module, "asyncio", SimpleNamespace(sleep=hold_backoff))
-        checkpoint = asyncio.create_task(
-            RunExecution(store, run).checkpoint_model(step_id, request, context, {})
-        )
+        checkpoint = asyncio.create_task(context.prepare_model_step(1, 0))
         try:
             async with asyncio.timeout(10):
                 await sleeping.wait()

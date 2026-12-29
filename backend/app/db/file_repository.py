@@ -148,7 +148,7 @@ async def inherited_chat_files(db: AsyncConnection, run: Record) -> list[FileRow
         .join(runs, runs.c.id == run_files.c.run_id)
         .join(
             messages,
-            sa.and_(messages.c.run_id == runs.c.id, messages.c.role == "assistant"),
+            sa.and_(messages.c.run_id == runs.c.id, messages.c.published),
         )
         .where(
             owner_scope(run_files, auth),

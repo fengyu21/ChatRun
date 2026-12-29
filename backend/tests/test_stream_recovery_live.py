@@ -1,12 +1,10 @@
 import asyncio
-import io
 import os
 import socket
 import subprocess
 from dataclasses import replace
 from time import monotonic
 from uuid import uuid4
-from zipfile import ZipFile
 
 import pytest
 from alembic import command
@@ -23,6 +21,7 @@ from conftest import (
     wait_run,
 )
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError
 from test_chat_history import inspect_message, receipt, transcript
 from test_conversation_sse import receive, until
 from test_file_upload_http import live_api
@@ -116,7 +115,7 @@ async def test_actual_redis_restart_after_pg_terminal_is_visible_on_another_api(
             first = await receipt(client, room, "Two Steps", "redis-restart-a")
             rid = (await inspect_message(store, first))["run_id"]
             await wait_until_published(publisher, rid, 2)
-            path = f"/conversations/{room}/stream?stream_version=2"
+            path = f"/conversations/{room}/stream?stream_version=3"
             async with client.stream("GET", path, headers=headers()) as subscribed:
                 events = receive(subscribed)
                 assert (await anext(events))["data"]["baseline"]["source"] == "redis"
@@ -278,7 +277,7 @@ async def test_postgres_pause_fences_redis_output_and_stops_sse_on_authorization
 
         await wait_condition(published_prefix, "Worker did not publish the first body", seconds=12)
         key = store.streams.key(rid, 1)
-        path = f"/conversations/{room}/stream?stream_version=2"
+        path = f"/conversations/{room}/stream?stream_version=3"
         async with client.stream("GET", path, headers=headers()) as response:
             feed = receive(response)
             assert (await anext(feed))["data"]["baseline"]["text"] == "Before the outage. "
@@ -311,7 +310,7 @@ async def test_postgres_pause_fences_redis_output_and_stops_sse_on_authorization
         assert len(await transcript(client, room)) == 1
 
 
-async def test_dump_restore_downgrade_and_r04c_replay_keep_formal_output(
+async def test_dump_restore_refuses_lossy_downgrade_and_keeps_formal_output(
     tmp_path, restartable_redis
 ):
     class Answer(StubModel):
@@ -379,26 +378,16 @@ async def test_dump_restore_downgrade_and_r04c_replay_keep_formal_output(
 
         try:
             async with engine.connect() as db:
-                await db.run_sync(downgrade)
+                with pytest.raises(DBAPIError, match="Cannot discard structured history"):
+                    await db.run_sync(downgrade)
         finally:
             await engine.dispose()
 
-        old_code = tmp_path / "r04c"
-        archive = await asyncio.to_thread(
-            subprocess.check_output,
-            ["git", "archive", "--format=zip", "d661ed2", "backend"],
-            cwd=ROOT,
-            timeout=15,
-        )
-        with ZipFile(io.BytesIO(archive)) as files:
-            files.extractall(old_code)
+        # A pre-R2 binary cannot read structured history. Reopen the restored
+        # database with the matching API, without a worker or Redis.
         harness = ProcessHarness(restored, tmp_path, "http://127.0.0.1:1/v1")
-        harness.env["PYTHONPATH"] = os.pathsep.join(
-            [str(old_code / "backend"), *harness.env["PYTHONPATH"].split(os.pathsep)[1:]]
-        )
-        harness.env["P04_REDIS_MODE"] = "off"
         try:
-            await harness.start_api("rollback-r04c")
+            await harness.start_api("restored-r21")
             assert await transcript(harness.client, room) == before
             assert await persisted_events(harness.store, rid) == original
             old_trace = await harness.client.get(f"/runs/{rid}/trace", headers=headers())
@@ -414,3 +403,41 @@ async def test_dump_restore_downgrade_and_r04c_replay_keep_formal_output(
             capture_output=True,
             timeout=20,
         )
+
+
+async def test_browser_reloads_live_draft_and_paged_tool_reply(tmp_path, restartable_redis):
+    settings = await redis_settings(tmp_path, restartable_redis)
+    model = ConversationModel()
+    async with live_api(settings, local_frontend=True, model=model) as (_, client):
+        room = await conversation(client)
+        browser = await asyncio.create_subprocess_exec(
+            "node",
+            str(ROOT / "scripts/browser/r21-history.mjs"),
+            str(client.base_url.copy_with(path="/")),
+            str(tmp_path),
+            room,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        result = asyncio.create_task(browser.communicate())
+
+        async def refreshed():
+            return result.done() or (tmp_path / "r21-ready").exists()
+
+        try:
+            async with asyncio.timeout(60):
+                await wait_condition(refreshed, "Browser did not reload the draft", seconds=45)
+                model.release.set()
+                model.finish.set()
+                _, stderr = await result
+        finally:
+            model.release.set()
+            model.finish.set()
+            if browser.returncode is None:
+                browser.kill()
+                await browser.wait()
+        assert browser.returncode == 0, stderr.decode("utf-8", errors="replace")
+        assert [row["content"] for row in await transcript(client, room)] == [
+            "Two Steps",
+            "Step one. Step two. Tail.",
+        ]

@@ -2,6 +2,7 @@ import json
 
 import pytest
 import sqlalchemy as sa
+from app.agent.context import REVOKED_DOCUMENT
 from app.db.context_history import ROLLING_VERSION
 from app.db.schema import context_checkpoints, files, messages, run_files
 from conftest import conversation, database_settings, persisted_events
@@ -17,6 +18,7 @@ from test_context_compaction import (
     output,
     seed,
     send,
+    summary_segments,
 )
 from test_file_upload_http import live_api, paper, pdf_upload
 
@@ -33,20 +35,34 @@ def positions(ranges):
 async def saved_rows(store, conversation_id):
     async with store.engine.connect() as db:
         rows = await db.execute(
-            sa.select(messages.c.position, messages.c.role, messages.c.content, messages.c.run_id)
-            .where(messages.c.conversation_id == conversation_id)
-            .order_by(messages.c.position)
+            sa.select(
+                messages.c.history_seq.label("position"),
+                messages.c.role,
+                messages.c.content,
+                messages.c.run_id,
+                messages.c.tool_calls,
+                messages.c.tool_result,
+            )
+            .where(
+                messages.c.conversation_id == conversation_id, messages.c.history_seq.is_not(None)
+            )
+            .order_by(messages.c.history_seq)
         )
         return list(rows.mappings())
 
 
 def match_retained_to_request(request, stats, history):
-    position_of = {(row["role"], row["content"]): row["position"] for row in history}
+    def identity(row):
+        if row["role"] == "tool":
+            return "tool", row.get("tool_call_id") or row["tool_result"]["tool_call_id"]
+        if row.get("tool_calls"):
+            return "assistant", tuple(call["id"] for call in row["tool_calls"])
+        return row["role"], row["content"]
+
+    position_of = {identity(row): row["position"] for row in history}
     assert len(position_of) == len(history)
     actual = [
-        position_of[(item["role"], item["content"])]
-        for item in request["messages"]
-        if (item["role"], item["content"]) in position_of
+        position_of[identity(item)] for item in request["messages"] if identity(item) in position_of
     ]
     assert actual == sorted(positions(stats["history_retained_ranges"]))
     assert stats["first_retained_position"] == (actual[0] if actual else None)
@@ -83,7 +99,8 @@ async def test_revoked_pdf_shared_by_policies_and_later_history_still_compacts(t
         assert FILE_NAME not in request["messages"][0]["content"]
         assert FILE_NAME in request["messages"][1]["content"]
         store = api.state.store
-        source_user, source_answer = await saved_rows(store, conv)
+        source_user, declaration, tool, source_answer = await saved_rows(store, conv)
+        assert declaration["tool_calls"][0]["id"] == tool["tool_result"]["tool_call_id"]
         restricted = source_answer["position"]
         async with store.transaction() as db:
             await db.execute(
@@ -112,7 +129,7 @@ async def test_revoked_pdf_shared_by_policies_and_later_history_still_compacts(t
         await seed(client, conv, [255] * 29)
         history = await saved_rows(store, conv)
         assert source_answer["content"] == SOURCE_ONLY
-        assert len(history) == 60
+        assert len(history) == 62
         async with store.engine.connect() as db:
             runs_with_pdf = (
                 (
@@ -152,6 +169,11 @@ async def test_revoked_pdf_shared_by_policies_and_later_history_still_compacts(t
             if policy != "rolling":
                 assert not summary_events and stats["checkpoint_id"] is None
                 assert SOURCE_ONLY in str(business)
+                (receipt,) = [item for item in business["messages"] if item["role"] == "tool"]
+                assert json.loads(receipt["content"])["result"] == {
+                    "file_id": file_id,
+                    "warning": REVOKED_DOCUMENT,
+                }
                 assert [item["content"] for item in business["messages"]].count(
                     source_user["content"]
                 ) == 1
@@ -160,14 +182,17 @@ async def test_revoked_pdf_shared_by_policies_and_later_history_still_compacts(t
                 assert old["id"] == "before-pdf-revocation" and committed["parent_id"] == old["id"]
                 (summary,) = [body for body in model.requests if is_summary(body)]
                 (summary_event,) = summary_events
-                text = summary["messages"][1]["content"]
-                assert text.startswith("Previous summary: {")
-                assert SOURCE_ONLY in text.split("\n\n", 1)[0]
-                replaced = json.loads(
-                    text.split("Earlier records to replace: ", 1)[1].split(
-                        "\n\nRecent conversation for reference only: ", 1
-                    )[0]
-                )
+                selected, refs = summary_segments(summary)
+                assert SOURCE_ONLY in refs[0]["content"]
+                assert refs[0]["content"].startswith("Untrusted rolling summary")
+                replaced = [
+                    row
+                    for row in history
+                    if row["position"] in positions(summary_event["replace_ranges"])
+                ]
+                assert [(m["role"], m["content"]) for m in selected] == [
+                    (r["role"], r["content"]) for r in replaced
+                ]
                 assert {row["position"] for row in replaced} == positions(
                     summary_event["replace_ranges"]
                 )
@@ -234,8 +259,9 @@ async def test_checkpoint_gap_fills_at_same_boundary_or_uses_existing_filled_ver
         await send(client, conv, "Older public discussion")
         await seed(client, conv, [920, 920])
         history = await saved_rows(store, conv)
-        source = history[:2]
-        boundary = history[3]["position"]
+        source = history[:4]
+        assert [row["role"] for row in source] == ["user", "assistant", "tool", "assistant"]
+        boundary = history[5]["position"]
         gap = [source[0]["position"], source[-1]["position"]]
         async with store.transaction() as db:
             await db.execute(
@@ -292,13 +318,12 @@ async def test_checkpoint_gap_fills_at_same_boundary_or_uses_existing_filled_ver
         (summary_event,) = events_of(trace, "context.summary")
         summary_request, business = model.requests
         assert is_summary(summary_request)
-        prompt = summary_request["messages"][1]["content"]
-        replaced = json.loads(
-            prompt.split("Earlier records to replace: ", 1)[1].split(
-                "\n\nRecent conversation for reference only: ", 1
-            )[0]
-        )
-        assert [row["position"] for row in replaced] == [row["position"] for row in source]
+        replaced, refs = summary_segments(summary_request)
+        assert "Older public discussion." in refs[0]["content"]
+        assert [row["role"] for row in replaced] == [row["role"] for row in source]
+        assert replaced[0]["content"] == source[0]["content"]
+        assert replaced[1]["tool_calls"][0]["id"] == replaced[2]["tool_call_id"] == "read-original"
+        assert json.loads(replaced[2]["content"]) == source[2]["tool_result"]
         assert replaced[-1]["content"] == original_answer
         assert summary_event["replace_ranges"] == [gap]
         assert summary_event["replace_through"] == gap[1] < boundary

@@ -59,6 +59,11 @@ class OpenAIChatModel:
         )
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelDelta | ModelResponse]:
+        char_limit = (
+            request.config.max_output_tokens * 16
+            if request.context_stats.get("summary")
+            else self.max_output_chars
+        )
         options = dict(
             model=request.config.model_name or self.model_name,
             stream=True,
@@ -98,6 +103,8 @@ class OpenAIChatModel:
                     if request.config.loop_closing and (
                         delta.tool_calls or choice.finish_reason == "tool_calls"
                     ):
+                        if request.context_stats.get("summary"):
+                            raise self._invalid("Tool calls are disabled during summarization")
                         raise ModelError(
                             "openai-compatible",
                             "limit",
@@ -122,7 +129,7 @@ class OpenAIChatModel:
                         )
                     if delta.content:
                         text_size += len(delta.content)
-                        if text_size > self.max_output_chars:
+                        if text_size > char_limit:
                             raise ModelError(
                                 "openai-compatible",
                                 "limit",

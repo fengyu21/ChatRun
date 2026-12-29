@@ -88,6 +88,9 @@ export function createConversationStream({
 
     function deliverConversation(event) {
       if (event.conversation_id !== target || idle) return;
+      if (event.v !== 3) {
+        throw Object.assign(new Error("Unsupported conversation stream"), { code: "stream_version_unsupported" });
+      }
       if (event.type === "conversation.snapshot") {
         snapshot = true;
         if (event.data.baseline?.run_id !== position?.run_id ||
@@ -105,7 +108,7 @@ export function createConversationStream({
         if (event.generation !== position.generation && event.type !== "run.finished") {
           throw new Error("会话流代际已改变");
         }
-        if (event.v !== 2 || !acceptRealtime(event)) return;
+        if (!acceptRealtime(event)) return;
         attempt = 0;
       }
       onEvent?.(event);

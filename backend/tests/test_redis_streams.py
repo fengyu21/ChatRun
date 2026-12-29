@@ -5,6 +5,8 @@ from dataclasses import replace
 
 import pytest
 import sqlalchemy as sa
+from app.agent.context import RunContext
+from app.agent.tools import ToolRegistry
 from app.contracts import ModelDelta, ModelResponse, ToolCall
 from app.db.run_lease import LeaseLost, RunLease
 from app.db.schema import runs
@@ -227,7 +229,7 @@ async def test_cold_snapshots_skip_completed_step_and_repair_lost_wakes(
             await wait_until_published(worker_api, rid, 2)
             stream = reader_api.state.store.streams
             monkeypatch.setattr(stream, "_wake_local", lambda _data: None)
-            path = f"/conversations/{room}/stream?stream_version=2"
+            path = f"/conversations/{room}/stream?stream_version=3"
             async with client.stream("GET", path, headers=headers()) as a:
                 async with second.stream("GET", path, headers=headers()) as b:
                     feeds = [receive(a), receive(b)]
@@ -269,7 +271,7 @@ async def test_warm_reader_rebases_completed_step_exactly_once(tmp_path, redis_c
         mid = await receipt(client, room, "Two Steps", "rebase")
         rid = (await inspect_message(api.state.store, mid))["run_id"]
         await wait_until_published(api, rid, 1)
-        path = f"/conversations/{room}/stream?stream_version=2"
+        path = f"/conversations/{room}/stream?stream_version=3"
         async with client.stream("GET", path, headers=headers()) as response:
             events = receive(response)
             shown = (await anext(events))["data"]["baseline"]["text"]
@@ -317,7 +319,7 @@ async def test_redis_outage_keeps_pg_terminal_and_next_run_can_stream(
         monkeypatch.setattr(store, "mark_stream_degraded", observe)
         rid = (await inspect_message(store, mid))["run_id"]
         await wait_until_published(api, rid, 2)
-        path = f"/conversations/{room}/stream?stream_version=2"
+        path = f"/conversations/{room}/stream?stream_version=3"
         async with client.stream("GET", path, headers=headers()) as response:
             events = receive(response)
             assert (await anext(events))["data"]["baseline"]["text"] == "Step one. Step two. "
@@ -391,7 +393,7 @@ async def test_reader_only_failure_shares_pg_status_and_healthy_api_keeps_stream
             mid = await receipt(client, room, "Two Steps", "isolated-read")
             rid = (await inspect_message(healthy.state.store, mid))["run_id"]
             await wait_until_published(healthy, rid, 2)
-            path = f"/conversations/{room}/stream?stream_version=2"
+            path = f"/conversations/{room}/stream?stream_version=3"
             store = affected.state.store
             status_calls = 0
             status_view = store.conversation_status_view
@@ -427,7 +429,7 @@ async def test_reader_only_failure_shares_pg_status_and_healthy_api_keeps_stream
                 async with client.stream(
                     "GET",
                     path,
-                    params={"stream_version": 2, "degraded_run": rid},
+                    params={"stream_version": 3, "degraded_run": rid},
                     headers=headers(),
                 ) as reconnected:
                     fresh = (await anext(receive(reconnected)))["data"]
@@ -473,7 +475,7 @@ async def test_handoff_reads_successor_first_batch_written_before_switch(
         monkeypatch.setattr(conversation_events, "read_conversation_batch", hold_reader)
         try:
             async with client.stream(
-                "GET", f"/conversations/{room}/stream?stream_version=2", headers=headers()
+                "GET", f"/conversations/{room}/stream?stream_version=3", headers=headers()
             ) as r:
                 events = receive(r)
                 assert (await anext(events))["data"]["baseline"]["text"] == "Previous prefix."
@@ -515,7 +517,7 @@ async def test_takeover_ignores_late_redis_rows_from_old_generation(tmp_path, re
         await store.finish_step(
             RunLease.from_run(first), step, output=ModelResponse(text="Durable first. ")
         )
-        path = f"/conversations/{room}/stream?stream_version=2"
+        path = f"/conversations/{room}/stream?stream_version=3"
         async with client.stream("GET", path, headers=headers()) as response:
             events = receive(response)
             assert (await anext(events))["data"]["baseline"]["text"] == "Durable first. "
@@ -563,7 +565,11 @@ async def test_worker_takeover_keeps_the_durable_pg_delivery_choice(tmp_path, re
         rid = (await inspect_message(store, mid))["run_id"]
         old = await store.claim_run("previous-owner", 30, run_id=rid)
         old_lease = RunLease.from_run(old)
-        await store.start_step(old, "model", 1)
+        context = await RunContext.load(store, ResumedModel(), ToolRegistry(), settings, old)
+        step_id, _ = await context.prepare_model_step(1, None)
+        (admitted,) = await store.list_steps(rid)
+        assert admitted["id"] == step_id and admitted["inputs_accepted"]
+        assert admitted["input_message_ids"] == [mid] and admitted["execution"] is None
         await store.mark_stream_degraded(old_lease)
         async with store.transaction() as db:
             await db.execute(
@@ -605,7 +611,7 @@ async def test_degraded_takeover_rebases_open_connections_to_the_reconnect_body(
             if iteration == 1:
                 await store.finish_step(lease, step, output=ModelResponse(text=text))
 
-        path = f"/conversations/{room}/stream?stream_version=2"
+        path = f"/conversations/{room}/stream?stream_version=3"
         completed_reads = []
         read_completed = conversation_events.read_completed_model_output
 
@@ -755,7 +761,7 @@ async def test_standalone_api_and_worker_share_the_redis_feed(tmp_path, redis_co
 
                 await wait_condition(has_body, "Standalone Worker did not publish Redis output")
             async with harness.client.stream(
-                "GET", f"/conversations/{room}/stream?stream_version=2", headers=headers()
+                "GET", f"/conversations/{room}/stream?stream_version=3", headers=headers()
             ) as response:
                 feed = receive(response)
                 baseline = (await anext(feed))["data"]["baseline"]
@@ -769,3 +775,34 @@ async def test_standalone_api_and_worker_share_the_redis_feed(tmp_path, redis_co
         finally:
             model.release["redis-probe"].set()
             await harness.close()
+
+
+async def test_only_the_active_pg_model_can_extend_the_live_draft(tmp_path, redis_container):
+    settings = await redis_settings(tmp_path, redis_container)
+    async with live_api(settings, embedded_worker=False) as (api, client):
+        room = await conversation(client)
+        store = api.state.store
+        mid = await receipt(client, room, "Bound draft", "step-filter")
+        rid = (await inspect_message(store, mid))["run_id"]
+        run = await store.claim_run("worker", 30, run_id=rid)
+        writer = store.streams.writer(run)
+        done = await store.start_step(run, "model", 1)
+        await writer.publish(WorkerEvent.body(done, "From Redis only"))
+        await store.finish_step(
+            RunLease.from_run(run), done, output=ModelResponse(text="From PostgreSQL. ")
+        )
+        active = await store.start_step(run, "model", 2)
+        await writer.publish(WorkerEvent.body("unrelated", "Ignore this."))
+        await writer.publish(WorkerEvent.body(active, "Live. "))
+        path = f"/conversations/{room}/stream?stream_version=3"
+        async with client.stream("GET", path, headers=headers()) as response:
+            feed = receive(response)
+            assert (await anext(feed))["data"]["baseline"]["text"] == "From PostgreSQL. Live. "
+            await writer.publish(WorkerEvent.body(done, "Late completed body"))
+            await writer.publish(WorkerEvent.body("unrelated", "Not a PG model"))
+            await writer.publish(WorkerEvent.body(active, "Tail."))
+            delta = await until(feed, "message.delta")
+            assert delta["step_id"] == active and delta["data"]["text"] == "Tail."
+        async with client.stream("GET", path, headers=headers()) as reopened:
+            baseline = (await anext(receive(reopened)))["data"]["baseline"]
+            assert baseline["text"] == "From PostgreSQL. Live. Tail."

@@ -264,8 +264,16 @@ async def test_membership_stops_new_work_but_preserves_receipts(tmp_path, bounda
                     assert file_id in str(upstream.requests[marker][0])
                     (document,) = pdf_inventory(upstream.requests[marker][0])
                     assert document["id"] == file_id
-                    assert steps[0]["attempt_registrations"] == before[0]["attempt_registrations"]
-                    assert len(steps[0]["attempt_registrations"]) == 1
+                    (registered,) = before[0]["attempt_registrations"]
+                    (sent,) = steps[0]["attempt_registrations"]
+                    assert "send" not in registered and sent == {**registered, "send": sent["send"]}
+                    assert not sent["send"]["redacted"] and not sent["send"]["removed_files"]
+                    assert any(
+                        event["type"] == "context.stats"
+                        and event["seq"] == sent["send"]["stats_seq"]
+                        and event["step_id"] == steps[0]["id"]
+                        for event in events
+                    )
                     async with h.store.engine.connect() as db:
                         (denied,) = (
                             (

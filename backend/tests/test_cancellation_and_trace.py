@@ -129,7 +129,8 @@ async def test_trace_uses_owner_scope_and_reports_missing_attempt_receipts(tmp_p
         assert trace["run"]["state"] == "succeeded"
         assert trace["run"]["cancel_requested_at"] is None
         assert trace["steps"][0]["attempt_registrations"] == []
-        assert not trace["steps"][0]["result_recorded"]
+        assert trace["steps"][0]["result_recorded"]
+        assert (await store.list_steps(run["id"]))[0]["output_message_id"]
         assert "Private" not in str(trace) and "private-worker" not in str(trace)
     finally:
         await store.close()

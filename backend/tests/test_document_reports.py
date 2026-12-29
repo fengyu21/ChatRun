@@ -39,7 +39,7 @@ class PaperModel(StubModel):
         query = next(m.content for m in reversed(context.messages) if m.role == "user")
         if query == "谢谢":
             return ModelResponse(text="收到。")
-        if not context.tool_results:
+        if context.messages[-1].role != "tool":
             if query in {"导出", "失败"}:
                 return ModelResponse(
                     tool_calls=[

@@ -134,7 +134,7 @@ async def run_trace(store, auth, run_id):
                             "retry_errors",
                         )
                     ),
-                    steps.c.output.is_not(None).label("result_recorded"),
+                    steps.c.output_message_id.is_not(None).label("result_recorded"),
                 )
                 .where(steps.c.run_id == run_id, store._scope(steps, auth))
                 .order_by(steps.c.position)

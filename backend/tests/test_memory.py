@@ -61,6 +61,12 @@ def results(body):
     return [json.loads(item["content"]) for item in body["messages"] if item["role"] == "tool"]
 
 
+def turn_results(body):
+    messages = body["messages"]
+    start = max(i for i, item in enumerate(messages) if item["role"] == "user")
+    return results({"messages": messages[start + 1 :]})
+
+
 def memory_text(body):
     return "\n".join(
         item["content"]
@@ -97,7 +103,7 @@ async def test_two_old_one_new_and_versions_visible_to_the_model(tmp_path):
             item["content"] for item in reversed(body["messages"]) if item["role"] == "user"
         )
         requests.setdefault(latest, []).append(body)
-        seen = results(body)
+        seen = turn_results(body)
         if latest == "Seed durable preference" and not seen:
             return invoke("add", kind="user", content=OLD)
         if latest == "Seed durable project convention" and not seen:
@@ -149,6 +155,11 @@ async def test_two_old_one_new_and_versions_visible_to_the_model(tmp_path):
         await send(client, empty, "Empty first snapshot")
         await send(client, seed_room, "Seed durable preference")
         await send(client, seed_room, "Seed durable project convention")
+        # Both Runs use call id "add". The second sees the old receipt, then issues
+        # its own call without applying a foreign Run's revision to this snapshot.
+        initial, completed = requests["Seed durable project convention"]
+        assert len(results(initial)) == 1 and not turn_results(initial)
+        assert [r["tool_call_id"] for r in results(completed)] == ["add", "add"]
         selected.update({row["kind"]: row["id"] for row in await rows(store, memory_entries)})
         a, b = [await conversation(client) for _ in range(2)]
         await send(client, a, "Open A")
@@ -254,7 +265,9 @@ async def test_compaction_refreshes_only_when_checkpoint_commits_and_survives_re
     async with live_api(configured(db, 12_000), model=failed) as (api, client):
         run_id = await send(client, b, "Compaction should fail")
         summary, kept, *_ = failed.requests
-        assert is_summary(summary) and not memory_text(summary)
+        assert (
+            is_summary(summary) and OLD in memory_text(summary) and NEW not in memory_text(summary)
+        )
         assert OLD in memory_text(kept) and NEW not in memory_text(kept)
         assert not await checkpoints(api.state.store, b)
         (stats,) = events_of(await persisted_events(api.state.store, run_id), "context.stats")
@@ -300,7 +313,7 @@ async def test_private_scope_cross_user_cross_tenant_and_tool_output_guard(tmp_p
         latest = next(
             item["content"] for item in reversed(body["messages"]) if item["role"] == "user"
         )
-        seen = results(body)
+        seen = turn_results(body)
         if latest == "Prime a private preference" and not seen:
             return invoke("add", kind="user", content=OLD)
         if latest == "Try editing a foreign entry":
@@ -343,7 +356,7 @@ async def test_private_scope_cross_user_cross_tenant_and_tool_output_guard(tmp_p
             auth("user-a2"), file_id, GrantRequest(kind="member", recipient_user_id="user-a")
         )
         await send(client, a, "Read the attached paper", [file_id])
-        observed = results(model.requests[-1])
+        observed = turn_results(model.requests[-1])
         assert raw in str(observed[0])
         assert observed[-1]["result"]["status"] == "fresh_user_required"
         assert await rows(store, memory_entries) == [entry]

@@ -21,6 +21,17 @@ async def stop_at(marker="p33-fault", **payload):
     await barrier("p33-continue")
 
 
+def after_publication():
+    original = Store.succeed_run
+
+    async def publish(self, run, *args, **kwargs):
+        followup = await original(self, run, *args, **kwargs)
+        await stop_at(run_id=run["id"])
+        return followup
+
+    Store.succeed_run = publish
+
+
 def after_step():
     original = Store.finish_step
 
@@ -157,6 +168,7 @@ def after_final_response():
 if __name__ == "__main__":
     TavilyWebSearch.ENDPOINT = os.environ["P33_SEARCH_URL"]
     hooks = {
+        "published": after_publication,
         "model-committed": after_step,
         "search-committed": after_step,
         "report-reserved": report_stage,

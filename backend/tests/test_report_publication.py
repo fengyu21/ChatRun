@@ -47,11 +47,18 @@ async def assert_unpublished(store, run_id, ids):
         assert await db.scalar(sa.select(runs.c.state).where(runs.c.id == run_id)) == "running"
         rows = await db.execute(sa.select(files.c.id, files.c.state).where(files.c.id.in_(ids)))
         assert dict(rows.all()) == dict.fromkeys(ids, "staged")
-        assert not await db.scalar(
-            sa.select(messages.c.id).where(
-                messages.c.run_id == run_id, messages.c.role == "assistant"
+        # Both tool declarations are durable before the reply and artifacts publish.
+        assistants = (
+            await db.execute(
+                sa.select(
+                    messages.c.published, messages.c.tool_calls, messages.c.history_seq
+                ).where(messages.c.run_id == run_id, messages.c.role == "assistant")
             )
-        )
+        ).all()
+        assert len(assistants) == len(BODIES) + 1
+        assert all(not row.published for row in assistants)
+        assert sum(bool(row.tool_calls) for row in assistants) == len(BODIES)
+        assert all((row.history_seq is not None) == bool(row.tool_calls) for row in assistants)
         assert not await db.scalar(
             sa.select(run_events.c.seq).where(
                 run_events.c.run_id == run_id,

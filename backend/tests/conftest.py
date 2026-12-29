@@ -144,7 +144,11 @@ class RecordingModel(OpenAIChatModel):
     def respond(self, request):
         body = json.loads(request.content)
         self.requests.append(body)
-        tool_messages = [message for message in body["messages"] if message["role"] == "tool"]
+        # A previous turn's tool evidence cannot answer this fixture's new search.
+        last_user = max(i for i, item in enumerate(body["messages"]) if item["role"] == "user")
+        tool_messages = [
+            message for message in body["messages"][last_user + 1 :] if message["role"] == "tool"
+        ]
         if not tool_messages:
             latest = next(
                 message["content"]

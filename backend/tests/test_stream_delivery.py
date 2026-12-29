@@ -79,7 +79,7 @@ def test_worker_display_protocol_projects_fields_and_separates_coordinates():
         }
     )
     assert WorkerEvent.decode(projected.encode()).wire() == {
-        "v": 2,
+        "v": 3,
         "type": "step.started",
         "step_id": "S1",
         "pg_seq": 17,
@@ -100,7 +100,7 @@ async def test_old_conversation_stream_version_is_rejected_but_control_replay_is
         rid = (await inspect_message(api.state.store, mid))["run_id"]
         closed = await client.post(f"/runs/{rid}/cancel", headers=headers())
         assert closed.status_code == 200
-        for version in ("", "?stream_version=1", "?stream_version=bogus"):
+        for version in ("", "?stream_version=1", "?stream_version=2", "?stream_version=bogus"):
             response = await client.get(f"/conversations/{room}/stream{version}", headers=headers())
             assert response.status_code == 404
             assert response.json()["code"] == "stream_version_unsupported"
@@ -301,7 +301,7 @@ async def test_redis_body_delivers_before_completion_without_batch_sql(
         mid = await receipt(client, room, "SQL fixture", f"batches-{count}")
         store = api.state.store
         rid = (await inspect_message(store, mid))["run_id"]
-        path = f"/conversations/{room}/stream?stream_version=2"
+        path = f"/conversations/{room}/stream?stream_version=3"
         async with asyncio.timeout(4):
             await entered.wait()
         async with client.stream("GET", path, headers=headers()) as response:
@@ -445,7 +445,7 @@ async def test_pg_reconciles_lost_terminal_artifact_and_proposal_delivery(
         mid = await receipt(client, room, "Generate report and propose a task", "lost-first")
         store = api.state.store
         rid = (await inspect_message(store, mid))["run_id"]
-        path = f"/conversations/{room}/stream?stream_version=2"
+        path = f"/conversations/{room}/stream?stream_version=3"
         async with client.stream("GET", path, headers=headers()) as response:
             feed = receive(response)
             assert (await anext(feed))["data"]["stream_run_id"] == rid
@@ -528,7 +528,7 @@ async def test_cold_redis_timeout_uses_formal_delivery_when_postgres_is_healthy(
 
         monkeypatch.setattr(store.streams, "read_entries", read_timeout)
         async with client.stream(
-            "GET", f"/conversations/{room}/stream?stream_version=2", headers=headers()
+            "GET", f"/conversations/{room}/stream?stream_version=3", headers=headers()
         ) as response:
             frame = await anext(receive(response))
             assert frame["type"] == "conversation.snapshot"

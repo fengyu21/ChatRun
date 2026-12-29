@@ -94,6 +94,12 @@ class ToolRegistry:
         tool = self._tools.get(name)
         return tool is not None and tool.read_only
 
+    def execution_budget(self, name):
+        tool = self._tools.get(name)
+        # Independent per-call safety bound. The actual character and byte ceilings
+        # remain enforced by the registry and the corresponding handler.
+        return 2 * ((tool.result_limit if tool else None) or self.max_result_chars)
+
     def result_wire_limit(self, name: str):
         tool = self._tools.get(name)
         return tool.result_wire_limit if tool is not None else None

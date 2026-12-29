@@ -34,8 +34,8 @@ def install():
     else:
         original = RunExecution.checkpoint_model
 
-        async def checkpoint(self, step_id, request, context, references):
-            await original(self, step_id, request, context, references)
+        async def checkpoint(self, step_id, request, context):
+            await original(self, step_id, request, context)
             if any(tool.tool_call_id == "first" for tool in request.tool_results):
                 mark("p42-held", {"step_id": step_id, "token": self.lease.token})
                 await barrier("p42-resume")

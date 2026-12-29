@@ -10,10 +10,11 @@
  * It contains no DOM code: views subscribe to the store and read derived turns.
  */
 
-import { ApiError } from "./api.js?v=18";
+import { ApiError } from "./api.js?v=19";
 import { newOperationKey } from "./files.js";
 import {
   activeRuns,
+  answeredRuns,
   applyEvent,
   buildTurns,
   createRunRecord,
@@ -27,8 +28,8 @@ import {
   sanitizeRuns,
   toolPhase,
   upsertRun,
-} from "./runs.js?v=15";
-import { createConversationStream } from "./stream.js?v=7";
+} from "./runs.js?v=16";
+import { createConversationStream } from "./stream.js?v=8";
 
 export function createSession({ api, storage, config, store, hooks = {} }) {
   let stream = null;
@@ -294,11 +295,7 @@ export function createSession({ api, storage, config, store, hooks = {} }) {
     }
 
     const known = new Set(state().runs.map((run) => run.id));
-    const answered = new Set(
-      state()
-        .messages.filter((message) => message.role === "assistant")
-        .map((message) => message.run_id),
-    );
+    const answered = answeredRuns(state().messages);
     const orphans = state()
       .messages.filter(
         (message) =>
@@ -436,7 +433,7 @@ export function createSession({ api, storage, config, store, hooks = {} }) {
     try {
       const payloads = await api.listTaskRuns(conversationId);
       if (token !== generation) return;
-      const answered = new Set(state().messages.filter((message) => message.role === "assistant").map((message) => message.run_id));
+      const answered = answeredRuns(state().messages);
       let runs = state().runs;
       let shouldRefresh = false;
       for (const payload of [...payloads].reverse()) {
@@ -748,6 +745,7 @@ export function createSession({ api, storage, config, store, hooks = {} }) {
       if (baseline?.run_id === payload.id) {
         const stats = baseline.context_stats;
         const keepPrefix = baseline.retain_prefix && current?.streamGeneration === baseline.generation
+          && (status.status_only || current.activeStep?.stepId === baseline.active_step?.stepId)
           && current.draft?.startsWith(baseline.text);
         const activeStep = status.status_only && keepPrefix ? current.activeStep : baseline.active_step;
         const draft = keepPrefix ? current.draft : baseline.text;
@@ -818,7 +816,7 @@ export function createSession({ api, storage, config, store, hooks = {} }) {
   async function discoverScheduledRuns(plans) {
     const token = generation;
     const conversationId = state().conversationId;
-    const answered = new Set(state().messages.filter((item) => item.role === "assistant").map((item) => item.run_id));
+    const answered = answeredRuns(state().messages);
     let shouldRefresh = false;
     for (const plan of plans) {
       const latest = plan.latest_run;

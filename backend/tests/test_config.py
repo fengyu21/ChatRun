@@ -77,7 +77,9 @@ def test_runtime_defaults_match_example_and_dataclass(monkeypatch):
     assert runtime.degraded_poll_interval == 2
     assert runtime.context_window == runtime.model_input_tokens == 200_000
     assert runtime.input_budget == 191_296
+    assert (runtime.compaction_trigger_ratio, runtime.compaction_target_ratio) == (0.8, 0.25)
     assert RollingContext(None, None, runtime).waterline == 160_000
+    assert runtime.compaction_target_input == 41_296
     root = Path(__file__).resolve().parents[2]
     for key, value in dotenv_values(root / ".env.example", interpolate=False).items():
         if key.startswith(("P0", "P1_", "P2_", "P32_", "P33_", "P41_", "P45_")):
@@ -119,3 +121,45 @@ def test_override_runtime_limits(monkeypatch):
     assert settings.worker_concurrency == 1 and settings.shutdown_timeout == 4
     assert settings.max_output_chars == 12000 and settings.delta_chars == 60
     assert settings.upstream_timeout == 15
+
+
+def test_effective_compaction_window_and_rounding(monkeypatch):
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *_args, **_kwargs: None)
+    monkeypatch.setenv("P2_COMPACTION_TRIGGER_RATIO", "0.71")
+    monkeypatch.setenv("P2_COMPACTION_TARGET_RATIO", "0.29")
+    settings = replace(
+        Settings.from_env(),
+        service_context_tokens=10001,
+        model_context_tokens=20000,
+        model_input_tokens=20000,
+        model_max_tokens=600,
+        context_margin_tokens=100,
+    )
+    assert settings.compaction_waterline == 7101
+    assert settings.compaction_target_input == 2200
+    limited = replace(settings, model_input_tokens=5000)
+    assert limited.compaction_waterline == limited.input_budget == 4900
+    assert limited.compaction_target_input == 2200
+    assert replace(settings, model_context_tokens=2000).compaction_target_input == 0
+    assert replace(settings, model_context_tokens=10000).compaction_target_input == 2200
+
+
+@pytest.mark.parametrize(
+    ("target", "trigger"),
+    [
+        ("0", "0.8"),
+        ("-0.01", "0.8"),
+        ("0.8", "0.8"),
+        ("0.9", "0.8"),
+        ("0.2", "1"),
+        ("0.2", "inf"),
+        ("nan", "0.8"),
+        ("0.2", "nan"),
+    ],
+)
+def test_invalid_compaction_ratios(monkeypatch, target, trigger):
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *_args, **_kwargs: None)
+    monkeypatch.setenv("P2_COMPACTION_TRIGGER_RATIO", trigger)
+    monkeypatch.setenv("P2_COMPACTION_TARGET_RATIO", target)
+    with pytest.raises(ValueError, match="P2_COMPACTION"):
+        Settings.from_env()

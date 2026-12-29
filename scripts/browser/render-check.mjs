@@ -237,10 +237,14 @@ const historyText = [
   "[来源](https://example.com/reference) [不安全](javascript:void(0))", "",
   "<b data-raw-html>原始标签</b> ![替代文字](https://example.com/image.png)",
 ].join("\\n");
+const publishedReply = (id, content) => ({
+  id, role: "assistant", published: true, content,
+  parts: [{ type: "text", message_id: id, content }],
+});
 const historyTurn = {
   key: "history", userMessage: { content: "**原始用户文本**" },
   supplements: [{ id: "supplement", content: "补充背景", input_state: "pending" }],
-  assistantMessage: { content: historyText },
+  assistantMessage: publishedReply("history-reply", historyText),
 };
 const draftRun = { ...state.runs[0], draft: "## 草稿标题\\n\\n第一段 **加" };
 const liveTurn = { key: "live", run: draftRun };
@@ -291,7 +295,7 @@ report.markdownBatched = stillBatched && writes === 1 &&
 const finalText = "## 最终标题\\n\\n[最终来源](https://example.com/final)";
 renderDraft(draftRun.draft + " 草稿尾巴");
 renderMarkdownTurns({
-  ...liveTurn, run: { ...draftRun, state: "succeeded" }, assistantMessage: { content: finalText },
+  ...liveTurn, run: { ...draftRun, state: "succeeded" }, assistantMessage: publishedReply("live-reply", finalText),
 });
 await new Promise((resolve) => setTimeout(resolve, 120));
 report.markdownFinal = liveNode === markdownRoot.querySelector('[data-turn-key="live"]') &&

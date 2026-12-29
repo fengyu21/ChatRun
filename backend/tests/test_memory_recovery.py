@@ -145,8 +145,11 @@ async def test_takeover_budgets_unregistered_tool_with_frozen_memory(tmp_path):
             run_id = await h.send(room, "budget")
             hold = await wait_marker(h, "p45-held")
             assert hold["run_id"] == run_id and hold["budget"] > 0
-            (model,) = await h.store.list_steps(run_id)
+            model, pending = await h.store.list_steps(run_id)
             assert model["kind"] == "model" and model["output"] is not None
+            assert pending["state"] == "pending" and pending["attempt"] == 0
+            assert pending["started_at"] is pending["execution"] is None
+            assert pending["parent_step_id"] == model["id"]
             (original,) = upstream.requests["budget"]
             assert BUDGET_MEMORY in memory_text(original)
 
@@ -156,6 +159,7 @@ async def test_takeover_budgets_unregistered_tool_with_frozen_memory(tmp_path):
             _, _, finished = await execution(h, run_id)
             assert (await h.row(runs, run_id))["fencing_token"] == 2
             (tool_step,) = [step for step in finished if step["kind"] == "tool"]
+            assert tool_step["id"] == pending["id"]
             assert tool_step["parent_step_id"] == model["id"]
             assert tool_step["execution"]["budget"] == hold["budget"]
             _, continued = upstream.requests["budget"]

@@ -1,8 +1,7 @@
 import sqlalchemy as sa
-from sqlalchemy.dialects.postgresql import JSONB
 
 from app.auth import active_member
-from app.db.schema import file_objects, file_read_grants, files, run_files, steps
+from app.db.schema import file_objects, file_read_grants, files, messages, run_files, steps
 
 PDF_TYPE = "application/pdf"
 MARKDOWN_TYPE = "text/markdown"
@@ -35,7 +34,7 @@ def run_attachment(auth, run_id):
 
 
 def staged_report(auth, run_id, *, check_membership=True):
-    receipt = sa.cast(steps.c.output, JSONB)
+    receipt = messages.c.tool_result
     result = receipt["result"]
     return sa.and_(
         _report_artifact(),
@@ -49,6 +48,7 @@ def staged_report(auth, run_id, *, check_membership=True):
         sa.select(1)
         .where(
             steps.c.id == files.c.step_id,
+            messages.c.id == steps.c.output_message_id,
             steps.c.run_id == files.c.run_id,
             steps.c.tenant_id == files.c.tenant_id,
             steps.c.user_id == files.c.user_id,

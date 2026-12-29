@@ -8,7 +8,7 @@ import pytest
 import sqlalchemy as sa
 from app.contracts import ModelResponse, ToolCall, failure
 from app.db.run_lease import LeaseLost, RunLease
-from app.db.schema import memberships, runs
+from app.db.schema import memberships, messages, runs
 from app.streaming import conversation_events as sse
 from app.streaming import redis_streams
 from app.streaming.stream_protocol import WorkerEvent
@@ -63,7 +63,7 @@ async def test_reconnect_uses_durable_prefix_and_replaces_generation(tmp_path, r
         writer = store.streams.writer(row)
         await writer.publish(WorkerEvent.body(step, "prefix "))
         original_watch = (await sse.read_conversation_batch(store, auth(), cid)).watch
-        path = f"/conversations/{cid}/stream?stream_version=2"
+        path = f"/conversations/{cid}/stream?stream_version=3"
         cursor = {"Last-Event-ID": "999999"}
         async with client.stream("GET", path, headers=headers() | cursor) as response:
             assert response.status_code == 200
@@ -78,6 +78,15 @@ async def test_reconnect_uses_durable_prefix_and_replaces_generation(tmp_path, r
             assert event["stream_id"] == "2-0" and event["generation"] == lease.token
             assert "pg_seq" not in event and "seq" not in event
             await store.finish_step(lease, step, output=ModelResponse(text="prefix suffix"))
+            async with store.engine.connect() as db:
+                saved_id, published = (
+                    await db.execute(
+                        sa.select(messages.c.id, messages.c.published).where(
+                            messages.c.source_step_id == step
+                        )
+                    )
+                ).one()
+                assert not published
             assert event["data"]["text"] == "suffix"
 
             async with store.transaction() as db:
@@ -114,6 +123,10 @@ async def test_reconnect_uses_durable_prefix_and_replaces_generation(tmp_path, r
             if message["id"] == terminal["data"]["message_id"]
         )
         assert formal["content"] == "prefix suffix" and formal["interrupted"]
+        assert formal["published"] and formal["id"] == saved_id
+        assert formal["parts"] == [
+            {"type": "text", "message_id": saved_id, "content": "prefix suffix"}
+        ]
 
 
 async def test_terminal_then_successor_on_one_connection(tmp_path):
@@ -124,7 +137,7 @@ async def test_terminal_then_successor_on_one_connection(tmp_path):
         store = api.state.store
         lease = RunLease.from_run(await store.claim_run("first", 30, run_id=first))
         async with client.stream(
-            "GET", f"/conversations/{cid}/stream?stream_version=2", headers=headers()
+            "GET", f"/conversations/{cid}/stream?stream_version=3", headers=headers()
         ) as res:
             events = receive(res)
             initial = (await anext(events))["data"]
@@ -175,7 +188,7 @@ async def test_first_frame_exposes_already_committed_terminal_result(tmp_path, f
         terminal = await wait_run(client, rid)
         assert terminal["state"] == ("failed" if failed else "succeeded")
         response = await client.get(
-            f"/conversations/{cid}/stream?stream_version=2", headers=headers()
+            f"/conversations/{cid}/stream?stream_version=3", headers=headers()
         )
         snapshot, idle = parse_sse(response.text)
         assert snapshot["type"] == "conversation.snapshot" and idle["type"] == "conversation.idle"
@@ -211,7 +224,7 @@ async def test_snapshot_recovers_task_proposal_after_fast_terminal_commit(tmp_pa
         rid = await queued_run(api, client, cid, "task proposal")
         assert (await wait_run(client, rid))["state"] == "succeeded"
         response = await client.get(
-            f"/conversations/{cid}/stream?stream_version=2", headers=headers()
+            f"/conversations/{cid}/stream?stream_version=3", headers=headers()
         )
         snapshot, idle = parse_sse(response.text)
         (proposal_id,) = snapshot["data"]["pending_proposal_ids"]
@@ -250,7 +263,7 @@ async def test_suspended_reader_releases_connection_and_replays_bounded_pages(
             for part in parts:
                 await writer.publish(WorkerEvent.body(step, part))
             async with client.stream(
-                "GET", f"/conversations/{cid}/stream?stream_version=2", headers=headers()
+                "GET", f"/conversations/{cid}/stream?stream_version=3", headers=headers()
             ) as fast:
                 assert (await anext(receive(fast)))["data"]["baseline"]["text"] == "".join(parts)
             replayed = []
@@ -277,7 +290,7 @@ async def test_subscription_stops_when_membership_is_revoked(tmp_path, monkeypat
     async with live_api(settings, embedded_worker=False) as (api, client):
         cid = await conversation(client)
         await queued_run(api, client, cid, "protected")
-        path = f"/conversations/{cid}/stream?stream_version=2"
+        path = f"/conversations/{cid}/stream?stream_version=3"
         for foreign in ("user-a2", "user-b"):
             assert (await client.get(path, headers=headers(foreign))).status_code == 404
         async with client.stream("GET", path, headers=headers()) as response:
@@ -316,7 +329,7 @@ async def test_subscription_rechecks_cookie_logout(tmp_path):
             json={"message": "Queued while authenticated"},
         )
         assert response.status_code == 202
-        path = f"/conversations/{cid}/stream?stream_version=2"
+        path = f"/conversations/{cid}/stream?stream_version=3"
         async with client.stream("GET", path, headers=scope) as response:
             events = receive(response)
             assert (await anext(events))["type"] == "conversation.snapshot"
@@ -346,7 +359,7 @@ async def test_identity_notice_scopes_active_connections_across_apis(tmp_path, c
             assert run is not None
             name, cookie = browser_cookie(first)
             affected = scope | {"Cookie": f"{name}={cookie}"}
-            path = f"/conversations/{room}/stream?stream_version=2"
+            path = f"/conversations/{room}/stream?stream_version=3"
             async with asyncio.timeout(3):
                 await reader.state.conversation_access.connected.wait()
             async with (
@@ -427,7 +440,7 @@ async def test_pg_unavailable_preserves_run_and_enforces_auth_window(
         rid = await queued_run(api, client, cid, "pg-offline")
         read = sse.read_conversation_batch
         async with client.stream(
-            "GET", f"/conversations/{cid}/stream?stream_version=2", headers=headers()
+            "GET", f"/conversations/{cid}/stream?stream_version=3", headers=headers()
         ) as r:
             events = receive(r)
             assert (await anext(events))["data"]["stream_run_id"] == rid
@@ -555,7 +568,7 @@ async def test_overflow_resynchronizes_only_the_slow_reader(tmp_path, redis_cont
             assert parse_sse(await anext(slow_reader))[0]["data"]["baseline"]["text"] == ""
             for _ in range(129):
                 await writer.publish(WorkerEvent.body(step, "x"))
-            url = f"/conversations/{cid}/stream?stream_version=2"
+            url = f"/conversations/{cid}/stream?stream_version=3"
             async with client.stream("GET", url, headers=headers()) as fast:
                 assert (await anext(receive(fast)))["data"]["baseline"]["text"] == "x" * 129
             assert parse_sse(await anext(slow_reader))[0]["type"] == "stream.degraded"

@@ -34,7 +34,7 @@ def register_conversation_routes(api, Auth, settings):
     @api.post("/conversations", status_code=201)
     async def create_conversation(body: ConversationRequest, auth: Auth):
         created = await api.state.store.create_conversation(auth)
-        created.update(chat_protocol=2, conversation_stream=True, conversation_stream_version=2)
+        created.update(chat_protocol=3, conversation_stream=True, conversation_stream_version=3)
         return created
 
     @api.get("/conversations")
@@ -47,7 +47,7 @@ def register_conversation_routes(api, Auth, settings):
         linked = await api.state.service.tasks.conversation_tasks(auth, conversation_id)
         if linked:
             result["tasks"] = linked
-        result.update(chat_protocol=2, conversation_stream=True, conversation_stream_version=2)
+        result.update(chat_protocol=3, conversation_stream=True, conversation_stream_version=3)
         return result
 
     @api.delete("/conversations/{conversation_id}", status_code=204, response_class=Response)
@@ -119,7 +119,7 @@ def register_conversation_routes(api, Auth, settings):
     ):
         store = api.state.store
         await store.get_conversation(auth, conversation_id)
-        if stream_version != "2":
+        if stream_version != "3":
             return JSONResponse(
                 {
                     "code": "stream_version_unsupported",

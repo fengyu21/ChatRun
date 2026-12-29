@@ -4,11 +4,10 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 
 import sqlalchemy as sa
-from sqlalchemy.dialects.postgresql import JSONB
 
 from app.auth import AuthenticationError, TenantChanged
 from app.contracts import TERMINAL_STATES
-from app.db.schema import run_events, steps, task_proposals
+from app.db.schema import messages, run_events, steps, task_proposals
 from app.db.store import ResourceNotFound
 from app.events import encode_sse
 from app.streaming.conversation_access import PG_UNAVAILABLE
@@ -126,9 +125,13 @@ async def read_completed_model_output(db, run_id, completed):
     if not completed:
         return ""
     output = await db.scalars(
-        sa.select(sa.cast(steps.c.output, JSONB)["text"].astext)
-        .where(steps.c.run_id == run_id, steps.c.id.in_(completed))
-        .order_by(steps.c.position)
+        sa.select(messages.c.content)
+        .where(
+            messages.c.run_id == run_id,
+            messages.c.role == "assistant",
+            messages.c.source_step_id.in_(completed),
+        )
+        .order_by(messages.c.position)
     )
     return "".join(text or "" for text in output)
 
@@ -216,14 +219,11 @@ async def read_view(db, store, auth, conversation_id, watch, degraded):
         or len(active) > MAX_ACTIVE_RUNS
     )
     signature = tuple((row["id"], row["state"], row["cancel_requested_at"]) for row in active)
-    if degraded and same_generation:
-        boundary, current_step = watch.step_boundary, None
-    else:
-        boundary, current_step = await read_step_boundary(db, run_id)
+    boundary, current_step = await read_step_boundary(db, run_id)
     viewing = Watch(run_id, generation, signature, boundary, proposals, degraded)
     if viewing == watch and not degraded:
         return ConversationBatch(viewing, events)
-    state_only = bool(degraded and same_generation)
+    state_only = bool(degraded and same_generation and boundary == watch.step_boundary)
     output, pg_seq, stats = "", 0, None
     if not state_only:
         output = await read_completed_model_output(db, run_id, boundary[0])

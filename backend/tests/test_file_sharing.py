@@ -16,10 +16,9 @@ from app.agent.context import (
     RunContext,
 )
 from app.agent.model_wire import wire_input_size
-from app.agent.rolling_context import SUMMARY_RULES
 from app.auth import AuthContext
 from app.contracts import ContextMessage, ModelRequest, ToolCall, ToolResult
-from app.db.context_history import ROLLING_VERSION
+from app.db.context_history import ROLLING_VERSION, HistoryBlock
 from app.db.schema import (
     context_checkpoints,
     file_read_grants,
@@ -86,7 +85,9 @@ class SharingUpstream(Upstream):
         )
         marker = "offline" if prompt.startswith("[Scheduled task") else prompt.removeprefix("P42 ")
         self.requests[marker].append(body)
-        outputs = tool_outputs(body)
+        # Earlier turns can use the same tool call IDs. Only the current
+        # exchange determines the fixture's next action.
+        outputs = current_tool_outputs(body)
         calls = []
         if not outputs and marker in {"normal", "retry", "takeover", "browser", "unattached"}:
             selected = self.selected or pdf_inventory(body)[0]["id"]
@@ -138,6 +139,11 @@ class SharingUpstream(Upstream):
             yield "data: [DONE]\n\n"
 
         return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+def current_tool_outputs(body):
+    start = max(i for i, row in enumerate(body["messages"]) if row["role"] == "user")
+    return tool_outputs({"messages": body["messages"][start + 1 :]})
 
 
 def tool_outputs(body):
@@ -509,7 +515,7 @@ async def test_grant_sources_resources_and_offline_tasks(tmp_path):
             for path in (
                 f"/conversations/{b_chat}",
                 f"/conversations/{b_chat}/messages",
-                f"/conversations/{b_chat}/stream?stream_version=2",
+                f"/conversations/{b_chat}/stream?stream_version=3",
                 f"/runs/{b_run}",
                 f"/runs/{b_run}/trace",
                 f"/files/{report['id']}/content",
@@ -671,7 +677,8 @@ async def test_grant_sources_resources_and_offline_tasks(tmp_path):
         assert (await b[0].get(content)).status_code == 401
         await after_revoke.kill()
         with pytest.raises(
-            sa.exc.DBAPIError, match="Cannot downgrade 0026 with object-backed reports"
+            sa.exc.DBAPIError,
+            match="Cannot discard structured history or active executions in R2.2",
         ):
             async with h.store.transaction() as db:
                 await db.run_sync(migrate, "0014_teams")
@@ -756,11 +763,13 @@ async def test_summary_send_checks_revoked_tool_results_without_editing_previous
             ),
         )
         context.current.append(parsed)
-        request = ModelRequest(
-            system_instruction=SUMMARY_RULES,
-            messages=[
-                ContextMessage(role="reference", content=SUMMARY),
-                ContextMessage(
+        context.history.summary_fixed = ModelRequest(
+            system_instruction=context.base_instruction, messages=[]
+        )
+        exchange = HistoryBlock(
+            [
+                dict(
+                    position=2,
                     role="assistant",
                     content=HISTORICAL_REPLY,
                     tool_calls=[
@@ -769,8 +778,16 @@ async def test_summary_send_checks_revoked_tool_results_without_editing_previous
                         ),
                     ],
                 ),
-                parsed,
+                dict(position=3, **parsed.model_dump()),
             ],
+            {file_id},
+            True,
+        )
+        request = context.history._summary_input(
+            [exchange],
+            [],
+            dict(summary=SUMMARY, covered_through=1, uncovered_ranges=[], file_ids=[file_id]),
+            512,
         )
         await context.history._run_summary(request)
         sent = model.requests[-1]

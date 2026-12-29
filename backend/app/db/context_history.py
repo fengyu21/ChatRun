@@ -4,8 +4,10 @@ import sqlalchemy as sa
 
 from app.auth import AuthContext
 from app.contracts import TERMINAL_STATES
+from app.db.file_access import attachable_document, readable_file, run_attachment
 from app.db.run_lease import RunLease
-from app.db.schema import context_checkpoints, messages, run_files, runs
+from app.db.schema import context_checkpoints, files, messages, run_files, runs, steps
+from app.db.snapshots import advance_base
 
 ROLLING_VERSION = "rolling-v1"
 PAGE_SIZE = 128
@@ -16,6 +18,27 @@ class HistoryBlock:
     rows: list
     file_ids: set[str]
     ended: bool
+
+    def units(self):
+        """A tool declaration and its ordered receipts are inseparable."""
+        from app.db.execution import interrupted
+
+        units = []
+        pending = []
+        for row in self.rows:
+            if pending:
+                result = row["tool_result"]
+                if not result or result["tool_call_id"] != pending.pop(0):
+                    raise interrupted()
+                units[-1].rows.append(row)
+            else:
+                if row["role"] == "tool":
+                    raise interrupted()
+                pending = [call["id"] for call in row["tool_calls"] or []]
+                units.append(HistoryBlock([row], self.file_ids, self.ended))
+        if pending:
+            raise interrupted()
+        return units
 
     @property
     def first(self):
@@ -39,6 +62,7 @@ class ContextHistory:
         self.auth = AuthContext(run["user_id"], run["tenant_id"], (run["tenant_id"],))
         self.memory = memory
         self.memory_fits = None
+        self.base = self.step_id = None
 
     def _versions(self):
         table = context_checkpoints
@@ -52,6 +76,37 @@ class ContextHistory:
             .order_by(table.c.covered_through.desc(), table.c.generation.desc())
         )
 
+    async def excluded_positions(self, through):
+        async with self.store.engine.connect() as db:
+            return list(
+                await db.scalars(
+                    sa.select(messages.c.history_seq).where(
+                        self.store._scope(messages, self.auth),
+                        messages.c.conversation_id == self.run["conversation_id"],
+                        messages.c.run_id != self.run["id"],
+                        messages.c.history_seq > self.cutoff,
+                        messages.c.history_seq <= through,
+                    )
+                )
+            )
+
+    async def active_positions(self, step_id=None):
+        # Admission preflight sees only previously closed batches. Once T1 has
+        # committed, the Step boundary is authoritative, even during takeover.
+        query = sa.select(messages.c.history_seq).where(
+            self.store._scope(messages, self.auth),
+            messages.c.run_id == self.run["id"],
+            messages.c.history_seq.is_not(None),
+        )
+        if step_id is not None:
+            query = query.join(steps, steps.c.run_id == messages.c.run_id).where(
+                steps.c.id == step_id,
+                steps.c.inputs_accepted,
+                messages.c.history_seq <= steps.c.increment_through,
+            )
+        async with self.store.engine.connect() as db:
+            return list(await db.scalars(query.order_by(messages.c.history_seq)))
+
     async def load(self, *, use_checkpoints):
         async with self.store.engine.connect() as connection:
             db = await connection.execution_options(isolation_level="REPEATABLE READ")
@@ -63,17 +118,15 @@ class ContextHistory:
                     head_id = await db.scalar(
                         versions.with_only_columns(context_checkpoints.c.id).limit(1)
                     )
-                    row = (
-                        (
-                            await db.execute(
-                                versions.where(
-                                    context_checkpoints.c.reference_through <= self.cutoff,
-                                ).limit(1)
-                            )
+                    if self.base is not None:
+                        versions = versions.where(
+                            context_checkpoints.c.id == self.base["checkpoint_id"]
                         )
-                        .mappings()
-                        .first()
-                    )
+                    else:
+                        versions = versions.where(
+                            context_checkpoints.c.reference_through <= self.cutoff
+                        )
+                    row = (await db.execute(versions.limit(1))).mappings().first()
                     if row is not None:
                         checkpoint = self.store._resource(row, self.auth)
                 start = checkpoint["covered_through"] if checkpoint else 0
@@ -105,6 +158,10 @@ class ContextHistory:
         query = (
             sa.select(
                 position.label("position"),
+                messages.c.id.label("message_id"),
+                messages.c.source_step_id,
+                messages.c.tool_calls,
+                messages.c.tool_result,
                 messages.c.role,
                 content.label("content"),
                 messages.c.run_id,
@@ -158,9 +215,33 @@ class ContextHistory:
             else:
                 blocks.append(turn)
                 end = turn.last
+        separated = []
         for block in blocks:
             block.rows.sort(key=lambda row: row["position"])
-        return blocks
+            if block.first <= covered_through < block.last:
+                # An older gap and a still-visible suffix may belong to one Run.
+                for visible in (False, True):
+                    rows = [r for r in block.rows if (r["position"] > covered_through) == visible]
+                    separated.append(HistoryBlock(rows, block.file_ids, block.ended))
+            else:
+                separated.append(block)
+        return separated
+
+    async def summary_documents(self, ids, *, check_membership):
+        # T1 has already bound every authorized attachment to the Run.
+        if not ids:
+            return set()
+        async with self.store.engine.connect() as db:
+            return set(
+                await db.scalars(
+                    sa.select(files.c.id).where(
+                        files.c.id.in_(ids),
+                        readable_file(self.auth, check_membership=check_membership),
+                        attachable_document(),
+                        run_attachment(self.auth, self.run["id"]),
+                    )
+                )
+            )
 
     async def commit(self, values, expected_head):
         table = context_checkpoints
@@ -174,9 +255,26 @@ class ContextHistory:
                 versions.with_only_columns(table.c.id).where(table.c.id == values["id"])
             )
             if existing is not None:
+                if self.base is not None:
+                    from app.db.schema import run_bases
+
+                    self.base = dict(
+                        (
+                            await db.execute(
+                                sa.select(run_bases).where(
+                                    run_bases.c.run_id == run["id"],
+                                    run_bases.c.checkpoint_id == existing,
+                                )
+                            )
+                        )
+                        .mappings()
+                        .one()
+                    )
                 if self.memory:
                     self.memory.snapshot = await self.memory.read(db)
                 return "committed"
+            if self.base is not None and self.base["checkpoint_id"] != values["parent_id"]:
+                return "checkpoint_conflict"
             head = (await db.execute(versions.limit(1))).mappings().first()
             if (head["id"] if head else None) != expected_head:
                 return "checkpoint_conflict"
@@ -205,6 +303,10 @@ class ContextHistory:
                     return "memory_refresh_too_large"
                 await self.memory.save(db, snapshot)
             await db.execute(table.insert().values(**values))
+            next_base = await advance_base(db, self, values, snapshot if self.memory else None)
+            await self.store.require_lease(db, RunLease.from_run(run))
+        if next_base:
+            self.base = next_base
         if self.memory:
             self.memory.snapshot = snapshot
         return "committed"

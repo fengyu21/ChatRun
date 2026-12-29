@@ -74,7 +74,7 @@ async def test_real_http_sse_disconnect_and_resume(tmp_path):
             assert response.status_code == 202
             run_id = response.json()["run_id"]
             await asyncio.wait_for(started.wait(), 2)
-            stream_path = f"/conversations/{conv}/stream?stream_version=2"
+            stream_path = f"/conversations/{conv}/stream?stream_version=3"
             async with client.stream("GET", stream_path, headers=headers()) as stream:
                 assert stream.headers["content-type"].startswith("text/event-stream")
                 assert "no-store" in stream.headers["cache-control"]

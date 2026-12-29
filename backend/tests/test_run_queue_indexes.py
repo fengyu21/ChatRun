@@ -1,3 +1,4 @@
+import pytest
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
@@ -105,6 +106,15 @@ async def test_run_queue_indexes_round_trip_and_plans(tmp_path):
             await db.exec_driver_sql("VACUUM ANALYZE runs")
         async with engine.begin() as db:
             await check_plans(db)
+        with pytest.raises(sa.exc.DBAPIError, match="active executions"):
+            async with engine.begin() as db:
+                await db.run_sync(downgrade)
+        async with engine.begin() as db:
+            await db.execute(
+                runs.update()
+                .where(runs.c.state == "running")
+                .values(state="cancelled", worker_id=None, lease_until=None)
+            )
         async with engine.begin() as db:
             await db.run_sync(downgrade)
             await check_indexes(db, False)

@@ -83,7 +83,7 @@ export function upsertRun(runs, record) {
     ...current,
     ...record,
     cursor: Math.max(current.cursor ?? 0, record.cursor ?? 0),
-    draft: record.draft === undefined || record.draft === "" ? current.draft : record.draft,
+    draft: isTerminal(record.state) ? "" : record.draft || current.draft,
     artifacts: mergeArtifacts(current.artifacts, record.artifacts),
   };
   const copy = runs.slice();
@@ -101,12 +101,12 @@ export function removeRun(runs, runId) {
  * the UI already appended, and deltas must never be duplicated.
  */
 export function applyEvent(runs, event) {
-  if (!event || (event.v !== 2 && typeof event.seq !== "number")) return runs;
+  if (!event || (event.v !== 3 && typeof event.seq !== "number")) return runs;
   const index = runs.findIndex((run) => run.id === event.run_id);
   if (index === -1) return runs;
   const current = runs[index];
-  if (event.v !== 2 && event.seq <= (current.cursor ?? 0)) return runs;
-  if (event.v === 2 && isTerminal(current.state) &&
+  if (event.v !== 3 && event.seq <= (current.cursor ?? 0)) return runs;
+  if (event.v === 3 && isTerminal(current.state) &&
       (event.type !== "run.finished" || current.terminalReplayed)) return runs;
 
   const data = event.data ?? {};
@@ -137,7 +137,7 @@ export function applyEvent(runs, event) {
       };
       break;
     case "step.finished":
-      if (event.v === 2 && current.activeStep?.stepId !== event.step_id) break;
+      if (event.v === 3 && current.activeStep?.stepId !== event.step_id) break;
       next = { ...next, activeStep: null };
       if (data.state === "failed") {
         // Keep the current draft until the Run settles and resolves the formal message.
@@ -150,6 +150,8 @@ export function applyEvent(runs, event) {
       next = { ...next, contextStats: { ...data, seq: event.pg_seq ?? event.seq, ts: event.ts ?? null } };
       break;
     case "message.delta":
+      if (event.v === 3 && (current.activeStep?.kind !== "model" ||
+          event.step_id !== current.activeStep.stepId || event.generation !== current.streamGeneration)) return runs;
       next = { ...next, draft: (next.draft ?? "") + (data.text ?? ""), phase: "generating" };
       break;
     case "artifact.created":
@@ -168,8 +170,8 @@ export function applyEvent(runs, event) {
         error: data.error ?? null,
         // The legacy Run feed may retain a display-only partial. Conversation SSE
         // resolves any interrupted text from the formal message.
-        partial: event.v === 2 ? "" : failed ? next.draft || next.partial : next.partial,
-        draft: failed || event.v === 2 ? "" : next.draft,
+        partial: event.v === 3 ? "" : failed ? next.draft || next.partial : next.partial,
+        draft: failed || event.v === 3 ? "" : next.draft,
         artifacts: failed ? [] : next.artifacts,
         finishedAt: event.ts ?? null,
         terminalReplayed: true,
@@ -212,6 +214,7 @@ export function reconcileRunRecord(record, payload) {
   return {
     ...record,
     ...scheduleOrigin(record, payload),
+    ...(terminal && { draft: "", activeStep: null }),
     state,
     // A live phase (searching/generating) is only meaningful while the Run lives.
     phase: terminal ? state : record.phase === "awaiting_ack" ? state : record.phase ?? state,
@@ -222,11 +225,23 @@ export function reconcileRunRecord(record, payload) {
   };
 }
 
+export function isPublishedReply(message) {
+  return message?.role === "assistant" && message.published === true;
+}
+
+export function answeredRuns(messages) {
+  return new Set(messages.filter(isPublishedReply).map((message) => message.run_id));
+}
+
+export function replyText(message) {
+  if (!isPublishedReply(message)) return null;
+  if (!Array.isArray(message.parts)) return message.content ?? "";
+  return message.parts.filter((part) => part.type === "text").map((part) => part.content).join("");
+}
+
 /** Drop drafts (and abandoned partials) whose assistant message is now durable. */
 export function dropAnsweredDrafts(runs, messages) {
-  const answered = new Set(
-    messages.filter((message) => message.role === "assistant").map((message) => message.run_id),
-  );
+  const answered = answeredRuns(messages);
   if (answered.size === 0) return runs;
   return runs.map((run) =>
     answered.has(run.id) && (run.draft || run.partial || run.artifacts?.length)
@@ -264,6 +279,7 @@ export function buildTurns({ messages = [], runs = [], pending = [], limit = 300
   const byRunId = new Map();
 
   for (const message of messages) {
+    if (message.role !== "user" && !isPublishedReply(message)) continue;
     if (message.input_state === "unexecuted") {
       const turn = newEmptyTurn({ key: `unexecuted:${message.id}` });
       turn.userMessage = message;
@@ -281,7 +297,7 @@ export function buildTurns({ messages = [], runs = [], pending = [], limit = 300
       if (!turn.userMessage) turn.userMessage = message;
       else turn.supplements.push(message);
     }
-    else if (message.role === "assistant") turn.assistantMessage = message;
+    else turn.assistantMessage = message;
   }
 
   for (const run of runs) {
@@ -390,7 +406,7 @@ export function sanitizeRuns(runs) {
       ...base,
       phase: typeof run.phase === "string" ? run.phase : base.phase,
       cursor: Number.isFinite(run.cursor) && run.cursor >= 0 ? Math.floor(run.cursor) : 0,
-      draft: typeof run.draft === "string" ? run.draft : "",
+      draft: !isTerminal(base.state) && typeof run.draft === "string" ? run.draft : "",
       artifacts: mergeArtifacts(run.artifacts),
       scheduleId: typeof run.scheduleId === "string" ? run.scheduleId : null,
       trigger: typeof run.trigger === "string" ? run.trigger : null,

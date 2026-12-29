@@ -142,7 +142,9 @@ def tool_message(tool: ToolResult):
     return {
         "role": "tool",
         "tool_call_id": tool.tool_call_id,
-        "content": tool.model_dump_json(),
+        "content": json.dumps(
+            tool.model_dump(mode="json"), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ),
     }
 
 
@@ -174,7 +176,7 @@ def model_input(request: ModelRequest):
                         "function": {
                             "name": call.name,
                             "arguments": (
-                                json.dumps(call.arguments, ensure_ascii=False)
+                                json.dumps(call.arguments, ensure_ascii=False, sort_keys=True)
                                 if call.invalid_arguments is None
                                 else call.invalid_arguments
                             ),

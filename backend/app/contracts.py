@@ -105,6 +105,9 @@ class ToolResult(StrictModel):
 
 class ContextMessage(StrictModel):
     role: Literal["memory", "reference", "user", "assistant", "tool"]
+    # Provenance survives the frozen request, but is never sent to the provider.
+    message_id: str | None = None
+    source_step_id: str | None = None
     content: str | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
     tool_result: ToolResult | None = None

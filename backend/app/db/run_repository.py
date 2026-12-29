@@ -7,13 +7,14 @@ from zoneinfo import ZoneInfo
 import sqlalchemy as sa
 
 from app.auth import AuthContext
-from app.contracts import TERMINAL_STATES, RunError
+from app.contracts import TERMINAL_STATES, ModelResponse, RunError
 from app.db import file_repository as attachments_db
 from app.db import report_repository
 from app.db.authorization_audit import write_best_effort_events
 from app.db.chat_history import history_tip, next_history_seq
 from app.db.execution import frozen_run_limits, interrupted
-from app.db.primitives import iso_utc, new_id, public_error, run_origin, timestamp
+from app.db.outputs import result_text, save_answer
+from app.db.primitives import iso_utc, public_error, run_origin, timestamp
 from app.db.run_lease import (
     CANCEL_CHANNEL,
     EXECUTION_TIMEOUT,
@@ -30,6 +31,7 @@ from app.db.run_lease import (
     lock_next_conversation,
 )
 from app.db.schema import messages, run_events, run_files, runs, steps
+from app.db.tool_batches import close_interrupted_batches
 
 logger = logging.getLogger(__name__)
 
@@ -372,7 +374,7 @@ class RunRepositoryMixin:
                 self._scope(messages, auth),
                 messages.c.conversation_id == run["conversation_id"],
                 order <= cutoff,
-                messages.c.role == "assistant",
+                messages.c.published,
                 runs.c.task_id.in_(attachments_db.dedicated_task_ids(auth, run["conversation_id"])),
             )
             .order_by(order.desc())
@@ -397,20 +399,44 @@ class RunRepositoryMixin:
             auth = AuthContext(run["user_id"], run["tenant_id"], (run["tenant_id"],))
             await self._conversation(db, auth, run["conversation_id"], lock=True)
             active = await self.require_lease(db, RunLease.from_run(run))
-            message_id, now = new_id("msg"), timestamp()
-            await db.execute(
-                messages.insert().values(
-                    id=message_id,
-                    tenant_id=run["tenant_id"],
-                    user_id=run["user_id"],
-                    conversation_id=run["conversation_id"],
-                    run_id=run["id"],
-                    role="assistant",
-                    content=content,
-                    created_at=now,
-                    history_seq=await next_history_seq(db),
+            final = (
+                await db.execute(
+                    sa.select(result_text(), steps.c.output_message_id).where(
+                        steps.c.run_id == run["id"],
+                        steps.c.id == final_step_id,
+                        steps.c.kind == "model",
+                        steps.c.state == "running",
+                        ~sa.exists().where(
+                            messages.c.run_id == run["id"],
+                            messages.c.tool_calls.is_not(None),
+                            messages.c.history_seq.is_(None),
+                        ),
+                    )
                 )
+            ).one_or_none()
+            if final is None or not content or not content.strip():
+                raise interrupted()
+            if final.output is not None:
+                saved = ModelResponse.model_validate_json(final.output)
+                if saved.tool_calls or saved.text != content:
+                    raise interrupted()
+            now = timestamp()
+            message_id = final.output_message_id or await save_answer(
+                db, active, final_step_id, ModelResponse(text=content), step_usage
             )
+            changed = await db.execute(
+                messages.update()
+                .where(
+                    messages.c.id == message_id,
+                    messages.c.source_step_id == final_step_id,
+                    messages.c.history_seq.is_(None),
+                    messages.c.role == "assistant",
+                    messages.c.tool_calls.is_(None),
+                )
+                .values(published=True, history_seq=await next_history_seq(db))
+            )
+            if not changed.rowcount:
+                raise interrupted()
             await self._finish_step(db, run["id"], final_step_id, "succeeded", usage=step_usage)
             selected, publish, leftovers = await report_repository.manifest(
                 db, run["id"], lock=True
@@ -493,13 +519,13 @@ class RunRepositoryMixin:
             *active,
             steps.c.kind == "tool",
             steps.c.attempt_token.is_not(None),
-            steps.c.output.is_(None),
+            steps.c.output_message_id.is_(None),
             steps.c.execution["read_only"].as_boolean().is_not(True),
         )
         publishing = sa.exists().where(
             *active,
             steps.c.kind == "model",
-            steps.c.output.is_not(None),
+            steps.c.output_message_id.is_not(None),
         ) & attachments_db.has_staged_report(run_id)
         return await db.scalar(sa.select(tool_unknown | publishing))
 
@@ -515,18 +541,18 @@ class RunRepositoryMixin:
             else:
                 unresolved_effect = await self._deadline_effect_unresolved(db, run_id)
         now = timestamp()
-        partial = await self._interrupted_message(db, row, now, prefix)
-        active_steps = (
-            (
-                await db.execute(
-                    sa.select(steps.c.id)
-                    .where(steps.c.run_id == run_id, steps.c.state == "running")
-                    .order_by(steps.c.position)
-                )
+        # Batch closure finalizes pending tools. Capture their declaration order
+        # first, so a denial before dispatch can name the next unstarted tool.
+        unfinished = (
+            await db.execute(
+                sa.select(steps.c.id, steps.c.state)
+                .where(steps.c.run_id == run_id, steps.c.state.in_(("running", "pending")))
+                .order_by(steps.c.position)
             )
-            .scalars()
-            .all()
-        )
+        ).all()
+        active_steps = [sid for sid, status in unfinished if status == "running"]
+        await close_interrupted_batches(db, row, state, error)
+        partial = await self._interrupted_message(db, row, now, prefix)
         for step_id in active_steps:
             await self._finish_step(db, run_id, step_id, state, error)
         if row["fencing_token"] > 1:
@@ -576,6 +602,11 @@ class RunRepositoryMixin:
             data["followup_run_id"] = followup
         effect = await self._event(db, run_id, "run.finished", data)
         if error and error.code in {"membership_inactive", "context_file_access_revoked"}:
+            denied_step = (
+                active_steps[-1]
+                if active_steps
+                else next((sid for sid, status in unfinished if status == "pending"), None)
+            )
             await write_best_effort_events(
                 db,
                 row,
@@ -587,7 +618,7 @@ class RunRepositoryMixin:
                         result="failed",
                         reason=error.code,
                         run_id=run_id,
-                        step_id=active_steps[-1] if active_steps else None,
+                        step_id=denied_step,
                         event_seq=effect["seq"],
                     )
                 ],

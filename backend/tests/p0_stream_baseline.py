@@ -46,7 +46,7 @@ async def read_stream(client, room, submitted, expected, realtime):
     first = finished = None
     visible = ""
     async with client.stream(
-        "GET", f"/conversations/{room}/stream?stream_version=2", headers=headers()
+        "GET", f"/conversations/{room}/stream?stream_version=3", headers=headers()
     ) as response:
         assert response.status_code == 200
         async for line in response.aiter_lines():

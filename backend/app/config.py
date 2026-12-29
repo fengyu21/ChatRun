@@ -1,5 +1,7 @@
 import os
 from dataclasses import dataclass, field
+from decimal import Decimal
+from math import ceil, floor
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -17,6 +19,10 @@ class Settings:
     model_api_key: str = field(default="", repr=False)
     model_stream_usage: bool = True
     model_timeout: float = 120.0
+    summary_timeout: float = 120.0
+    summary_max_tokens: int = 8192
+    compaction_trigger_ratio: float = 0.8
+    compaction_target_ratio: float = 0.25
     model_max_tokens: int = DEFAULT_MODEL_MAX_TOKENS
     tavily_api_key: str = field(default="", repr=False)
     auth_origins: tuple[str, ...] = ("http://127.0.0.1:8000", "http://localhost:8000")
@@ -95,6 +101,8 @@ class Settings:
         positive_fields = (
             "model_timeout",
             "model_max_tokens",
+            "summary_max_tokens",
+            "summary_timeout",
             "upstream_timeout",
             "heartbeat_interval",
             "repair_interval",
@@ -153,6 +161,10 @@ class Settings:
             raise ValueError("pdf_cache_bytes must fit a maximum size upload")
         if self.auth_attempt_capacity < 2:
             raise ValueError("auth_attempt_capacity must fit both address and username")
+        if not 0 < self.compaction_target_ratio < self.compaction_trigger_ratio < 1:
+            raise ValueError(
+                "Expected 0 < P2_COMPACTION_TARGET_RATIO < P2_COMPACTION_TRIGGER_RATIO < 1"
+            )
         if self.input_budget <= 0:
             raise ValueError("Model window must leave room for input, output and safety margin")
         if self.lease_heartbeat_interval >= self.lease_seconds:
@@ -288,6 +300,14 @@ class Settings:
             model_timeout=float(
                 os.getenv("P0_MODEL_TIMEOUT") or os.getenv("LLM_TIMEOUT", str(cls.model_timeout))
             ),
+            compaction_trigger_ratio=float(
+                os.getenv("P2_COMPACTION_TRIGGER_RATIO", str(cls.compaction_trigger_ratio))
+            ),
+            compaction_target_ratio=float(
+                os.getenv("P2_COMPACTION_TARGET_RATIO", str(cls.compaction_target_ratio))
+            ),
+            summary_timeout=float(os.getenv("P2_SUMMARY_TIMEOUT", str(cls.summary_timeout))),
+            summary_max_tokens=int(os.getenv("P2_SUMMARY_MAX_TOKENS", str(cls.summary_max_tokens))),
             model_max_tokens=int(os.getenv("P0_MODEL_MAX_TOKENS", str(cls.model_max_tokens))),
             tavily_api_key=os.getenv("TAVILY_API_KEY", "").strip(),
             max_output_chars=int(os.getenv("P0_MAX_OUTPUT_CHARS", str(cls.max_output_chars))),
@@ -384,6 +404,16 @@ class Settings:
     @property
     def context_window(self):
         return min(self.service_context_tokens, self.model_context_tokens)
+
+    @property
+    def compaction_waterline(self):
+        threshold = ceil(self.context_window * Decimal(str(self.compaction_trigger_ratio)))
+        return min(self.input_budget, threshold)
+
+    @property
+    def compaction_target_input(self):
+        target = floor(self.context_window * Decimal(str(self.compaction_target_ratio)))
+        return max(0, target - self.model_max_tokens - self.context_margin_tokens)
 
     def input_limit(self, output_tokens):
         return min(self.context_window - output_tokens, self.model_input_tokens) - (

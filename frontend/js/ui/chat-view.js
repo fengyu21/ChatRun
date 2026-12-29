@@ -5,7 +5,7 @@
  */
 
 import { attachmentIds, formatSize, mergeArtifacts } from "../files.js";
-import { describeRunError, isTerminal, phaseLabel } from "../runs.js?v=15";
+import { describeRunError, isTerminal, phaseLabel, replyText } from "../runs.js?v=16";
 import { formatDuration, formatScheduledTime, truncate } from "./format.js?v=5";
 import { renderMarkdown } from "./markdown.js";
 import { button as fileButton, moreMenu } from "./panel.js?v=3";
@@ -450,10 +450,10 @@ function updateTurnNode(node, turn, updateAssistantReply, fileActions) {
   setHidden(node.instruction, !snapshot?.instruction);
   setText(node.instructionText, snapshot?.instruction ?? "");
 
-  const assistantContent = turn.assistantMessage?.content ?? null;
+  const assistantContent = replyText(turn.assistantMessage);
   const draft = run?.draft ?? "";
   const terminal = run ? isTerminal(run.state) : false;
-  const live = Boolean(run && !terminal);
+  const live = Boolean(run && !terminal && assistantContent === null);
   const failed = Boolean(run && terminal && run.state !== "succeeded" && !assistantContent);
   // Text a failed Run already streamed stays visible, marked as incomplete.
   const cancelled = run?.state === "cancelled";

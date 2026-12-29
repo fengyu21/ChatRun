@@ -53,6 +53,11 @@ def proposal_body(**changes):
     } | changes
 
 
+def current_tools(messages):
+    start = max(i for i, item in enumerate(messages) if item["role"] == "user")
+    return [item for item in messages[start + 1 :] if item["role"] == "tool"]
+
+
 class TaskModel(RecordingModel):
     def __init__(self, attachments=()):
         super().__init__()
@@ -65,7 +70,8 @@ class TaskModel(RecordingModel):
             return output("Earlier discussion covered independent examples.")
         messages = body["messages"]
         latest = next(item["content"] for item in reversed(messages) if item["role"] == "user")
-        tool = next((item for item in reversed(messages) if item["role"] == "tool"), None)
+        tools = current_tools(messages)
+        tool = tools[-1] if tools else None
         if tool and latest == SOURCE:
             outcome = json.loads(tool["content"])["result"]
             if "error" in outcome:
@@ -302,9 +308,9 @@ async def test_model_proposal_replay_context_and_report(tmp_path, monkeypatch):
 
         async with api.state.store.transaction() as db:
             covered = await db.scalar(
-                sa.select(messages.c.position).where(
+                sa.select(messages.c.history_seq).where(
                     messages.c.run_id == retried["id"],
-                    messages.c.role == "assistant",
+                    messages.c.published,
                 )
             )
             await db.execute(
@@ -358,11 +364,11 @@ async def test_create_task_is_budgeted_before_compaction_in_small_window(tmp_pat
         first, *_ = events_of(events, "context.stats")
         assert first["candidate_input_tokens"] >= first["waterline_tokens"] == 3_680
         if len(history_sizes) == 3:
-            assert first["candidate_input_tokens"] == first["estimated_input_tokens"]
-            assert first["compression_reason"] == "no_compressible_history"
+            assert first["candidate_input_tokens"] <= first["input_limit_tokens"]
         else:
             assert first["candidate_input_tokens"] > first["input_limit_tokens"]
-            assert first["checkpoint_committed"] and first["compression_reason"] == "committed"
+        assert first["checkpoint_committed"] and first["compression_reason"] == "committed"
+        assert first["estimated_input_tokens"] < first["candidate_input_tokens"]
         assert first["estimated_input_tokens"] <= first["input_limit_tokens"]
         first_business = next(body for body in model.requests if not is_summary(body))
         assert "create_task" in {tool["function"]["name"] for tool in first_business["tools"]}
@@ -385,7 +391,7 @@ async def test_tasks_support_owned_ready_markdown_reports_and_reject_staged_or_f
                 return output("Earlier discussion covered independent examples.")
             messages = body["messages"]
             latest = next(item["content"] for item in reversed(messages) if item["role"] == "user")
-            tools = [item for item in messages if item["role"] == "tool"]
+            tools = current_tools(messages)
             if latest == "Propose with staged report":
                 self.requests.append(body)
                 if not tools:
@@ -430,7 +436,7 @@ async def test_tasks_support_owned_ready_markdown_reports_and_reject_staged_or_f
         assert inventory == [
             {"id": report["id"], "name": report["name"], "media_type": "text/markdown"}
         ]
-        (tool_message,) = [message for message in final["messages"] if message["role"] == "tool"]
+        (tool_message,) = current_tools(final["messages"])
         assert json.loads(tool_message["content"])["result"]["text"] == REPORT
 
     model = ReportTaskModel()

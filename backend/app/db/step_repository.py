@@ -4,10 +4,11 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
 
 from app.auth import subscription_active
-from app.contracts import ToolResult
-from app.db import report_repository
+from app.contracts import ModelResponse, ToolResult
+from app.db import report_repository, tool_batches
 from app.db.authorization_audit import audit_document_result
 from app.db.execution import interrupted
+from app.db.outputs import metadata, result_text
 from app.db.primitives import new_id, public_error, timestamp
 from app.db.run_lease import RunLease
 from app.db.schema import run_events, runs, steps
@@ -87,6 +88,27 @@ class StepRepositoryMixin:
     ):
         async with self.transaction() as db:
             await self.require_lease(db, RunLease.from_run(run))
+            if kind == "tool" and parent_step_id is not None:
+                pending = (
+                    await db.execute(
+                        steps.update()
+                        .where(
+                            steps.c.run_id == run["id"],
+                            steps.c.kind == "tool",
+                            steps.c.parent_step_id == parent_step_id,
+                            steps.c.iteration == iteration,
+                            steps.c.tool_call_id == tool_call_id,
+                            steps.c.tool_name == tool_name,
+                            steps.c.state == "pending",
+                            steps.c.execution.is_(None),
+                        )
+                        .values(execution=execution)
+                        .returning(steps.c.id)
+                    )
+                ).scalar_one_or_none()
+                if pending is None:
+                    raise interrupted()
+                return pending
             return await self._insert_step(
                 db,
                 run,
@@ -109,8 +131,9 @@ class StepRepositoryMixin:
         parent_step_id=None,
         tool_call_id=None,
         execution=None,
+        step_id=None,
     ):
-        step_id = new_id("step")
+        step_id = step_id or new_id("step")
         await db.execute(
             steps.insert().values(
                 id=step_id,
@@ -151,7 +174,7 @@ class StepRepositoryMixin:
             steps.c.run_id == lease.run_id,
             steps.c.kind == "model",
             steps.c.state == "running",
-            steps.c.output.is_(None),
+            steps.c.output_message_id.is_(None),
             steps.c.attempt == attempt,
             steps.c.attempt_token == lease.token,
         )
@@ -213,12 +236,13 @@ class StepRepositoryMixin:
         usage=None,
         observation=None,
         output=None,
+        output_id=None,
         loop=None,
     ):
         error_data = error.model_dump() if error else None
         values = dict(state=state, finished_at=timestamp(), error=error_data, usage=usage)
         if output is not None:
-            values["output"] = output.model_dump_json()
+            values.update(output_message_id=output_id, output_meta=metadata(output))
         if loop is not None:
             values["execution"] = steps.c.execution.op("||")(
                 sa.literal({"loop": loop}, type_=JSONB)
@@ -230,7 +254,9 @@ class StepRepositoryMixin:
                     .where(
                         steps.c.id == step_id,
                         steps.c.run_id == run_id,
-                        steps.c.state == "running",
+                        steps.c.state.in_(("running", "pending"))
+                        if isinstance(output, ToolResult)
+                        else steps.c.state == "running",
                     )
                     .values(**values)
                     .returning(
@@ -265,18 +291,56 @@ class StepRepositoryMixin:
     async def finish_step(
         self, lease: RunLease, step_id, usage=None, observation=None, output=None, *, loop=None
     ):
-        async with self.transaction() as db:
-            await self.require_lease(db, lease)
-            await self._finish_step(
-                db,
-                lease.run_id,
-                step_id,
-                "succeeded",
-                usage=usage,
-                observation=observation,
-                output=output,
-                loop=loop,
-            )
+        scope = sa.and_(steps.c.id == step_id, steps.c.run_id == lease.run_id)
+        try:
+            async with self.transaction() as db:
+                run = await self.require_lease(db, lease)
+                output_id = None
+                if output is not None:
+                    step = (
+                        (await db.execute(sa.select(steps, result_text()).where(scope)))
+                        .mappings()
+                        .one()
+                    )
+                    if (
+                        step["state"] == "succeeded"
+                        and step["output"]
+                        and type(output).model_validate_json(step["output"]) == output
+                    ):
+                        return
+                    if step["state"] not in ("running", "pending") or step["output"] is not None:
+                        raise interrupted()
+                    if isinstance(output, ModelResponse) and step["kind"] == "model":
+                        output_id = await tool_batches.declare(db, run, step, output)
+                    elif isinstance(output, ToolResult) and step["kind"] == "tool":
+                        output_id = await tool_batches.record_receipt(db, run, step, output)
+                    else:
+                        raise interrupted()
+                await self._finish_step(
+                    db,
+                    lease.run_id,
+                    step_id,
+                    "succeeded",
+                    usage=usage,
+                    observation=observation,
+                    output=output,
+                    output_id=output_id,
+                    loop=loop,
+                )
+                if isinstance(output, ToolResult):
+                    await tool_batches.close_if_ready(db, run, step)
+        except (sa.exc.DBAPIError, OSError, TimeoutError):
+            if output is None:
+                raise
+            async with self.transaction() as db:
+                await self.require_lease(db, lease)
+                saved = await db.scalar(
+                    sa.select(result_text())
+                    .select_from(steps)
+                    .where(scope, steps.c.state == "succeeded")
+                )
+                if not saved or type(output).model_validate_json(saved) != output:
+                    raise
 
     async def list_steps(self, run_id):
         async with self.engine.connect() as db:
@@ -284,7 +348,7 @@ class StepRepositoryMixin:
                 dict(row)
                 for row in (
                     await db.execute(
-                        sa.select(steps)
+                        sa.select(steps, result_text())
                         .where(
                             steps.c.run_id == run_id,
                         )
